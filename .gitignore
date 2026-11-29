@@ -14,6 +14,8 @@ build-out*/
 # 本地运行时数据（dev 环境的库与素材，别提交）
 data/
 storage/
+# smoke / bench 用的模型缓存会落在仓库根（体积上百 MB，随时可重下）
+models/
 
 # 密钥与运行时状态
 .api-token

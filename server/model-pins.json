@@ -5,7 +5,8 @@
     "Xenova/clip-vit-base-patch32/onnx/vision_model_quantized.onnx": "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299",
     "Xenova/clip-vit-base-patch32/onnx/text_model_quantized.onnx": "73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a",
     "openpixels-app/browser-models/realesrgan_x4plus_w16.onnx": "29fbb9bc95708f9f63966804a389be77fe060dbdda882402bd1592a10908d364",
-    "openpixels-app/browser-models/realesr_general_x4v3.onnx": "0e121299bf9b23a764d3f9e2120d0d0727d5ac5032e03a46cb78d28bcc7c6872"
+    "openpixels-app/browser-models/realesr_general_x4v3.onnx": "0e121299bf9b23a764d3f9e2120d0d0727d5ac5032e03a46cb78d28bcc7c6872",
+    "openpixels-app/browser-models/realesrgan_x4plus_anime_6b_w16.onnx": "26e4edb17ecd25676f58ffca1af3352cbd928bd4bc2eaec1461b7b72be0a2c41"
   },
   "zips": {
     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip": "abc02804e17982a3be33675e4d471e91ea374e65b70167abc09e31acb412802d",

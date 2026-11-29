@@ -2,6 +2,7 @@
 // 整理概览 / 相似图整理路由：CLIP 聚类、pHash 相似、格式重复、旋转重命名（从 app.js 拆出）
 import * as ai from '../ai.js';
 import * as clip from '../clip.js';
+import * as dino from '../lib/dino.js';
 import * as lib from '../library.js';
 import * as nd from '../lib/nondestructive.js';
 import { bakeOps } from '../lib/edit.js';
@@ -62,6 +63,11 @@ export function register(app, ctx) {
   // CLIP 状态与全库补算
   app.get('/api/clip/status', (_req, res) => res.json(clip.backfillStatus()));
   app.post('/api/clip/backfill', (_req, res) => res.json(clip.startBackfill()));
+
+  // DINOv2 实例特征状态与补算（以图搜图的第二路，也是「同一物体不同角度」的主力）
+  app.get('/api/dino/status', (_req, res) => res.json({ ...dino.backfillStatus(), missing: dino.missingCount() }));
+  app.post('/api/dino/backfill', (_req, res) => res.json(dino.startBackfill()));
+  app.post('/api/dino/install', asyncRoute(async (_req, res) => res.json(await dino.startInstall())));
 
   // 同名跨格式去重：同目录同名（如 5.jpg 与 5.png）视为同一张，推荐保留 PNG；删除复用 /api/similar/resolve
   app.get('/api/dupes/format', (req, res) => {

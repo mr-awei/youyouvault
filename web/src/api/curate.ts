@@ -31,6 +31,21 @@ export const curateAPI = {
       '/api/clip/status'
     ),
   clipBackfill: () => request<{ ok: boolean; total?: number; message?: string }>('/api/clip/backfill', { method: 'POST' }),
+  /** DINOv2 实例特征：以图搜图的第二路（同一物体不同角度/裁剪） */
+  dinoStatus: () =>
+    request<{
+      running: boolean;
+      done: number;
+      total: number;
+      error: string;
+      indexed: number;
+      missing: number;
+      model: string;
+      ready: boolean;
+      loadError: string;
+      downloaded: boolean;
+    }>('/api/dino/status'),
+  dinoBackfill: () => request<{ ok: boolean; total?: number; message?: string }>('/api/dino/backfill', { method: 'POST' }),
   formatDupes: (ids?: number[]) =>
     request<SimilarGroups>(`/api/dupes/format${ids?.length ? `?ids=${ids.join(',')}` : ''}`),
   resolveSimilar: (keepId: number, removeIds: number[]) =>

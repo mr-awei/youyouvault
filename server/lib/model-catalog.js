@@ -17,7 +17,7 @@ export const MODEL_GROUPS = [
     label: '画质增强 / 超分',
     hint: 'Real-ESRGAN、Real-CUGAN 走 ncnn + Vulkan（吃显卡）；Swin2SR 走 ONNX（纯 CPU）。社区 .param 与内置模型同属 ESRGAN 架构，可直接互换',
   },
-  { id: 'semantic', label: '语义检索', hint: 'CLIP 图文向量，支持用一句话搜图' },
+  { id: 'semantic', label: '语义检索', hint: 'CLIP 图文向量（一句话搜图）+ DINOv2 实例特征（同一个东西不同角度），两路融合' },
 ];
 
 /**
@@ -175,6 +175,18 @@ export const MODEL_CATALOG = [
     required: true,
     pinned: false,
     note: '英文语料训练，中文查询靠弱对齐；下一轮换 Chinese-CLIP ViT-B/16（同样 512 维、有现成 ONNX）只需重建索引，是目前性价比最高的替换',
+  },
+  {
+    id: 'semantic:dinov2-small',
+    group: 'semantic',
+    name: 'DINOv2 ViT-S/14',
+    desc: '实例级视觉特征，384 维；以图搜图 / 相似图的「是不是同一个东西」这一路',
+    sizeHint: 24_000_000,
+    source: 'onnx-community/dinov2-small',
+    license: 'Apache-2.0',
+    required: false,
+    pinned: false,
+    note: '自监督纯视觉表征，同物体换角度/裁剪/调色余弦仍有 0.7+，不同物体普遍 < 0.2；与 CLIP 语义向量互补',
   },
 ];
 

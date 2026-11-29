@@ -135,6 +135,11 @@ function ViewSwitch({ value, onChange }: { value: ViewMode; onChange: (m: ViewMo
   );
 }
 
+/** 取 colorHex（多色用逗号分隔）里的第一个颜色；色盘与色号输入只编辑这一个 */
+function primaryColor(hex?: string): string {
+  return (String(hex || '').split(',')[0] || '').trim() || '#f97316';
+}
+
 export default function FilterBar({
   filters,
   onChange,
@@ -207,10 +212,11 @@ export default function FilterBar({
 
   /* 颜色草稿：色盘拖动/选色高频变化，静止 150ms 后才提交筛选（与「停下即搜」一致）。
    * 用 useEffect 去抖（与智能检索页同款），比“事件内 setTimeout”更稳，不会被卸载清理误清。 */
-  const [draft, setDraft] = useState({ hex: filters.colorHex || '#f97316', tol: filters.colorTol ?? 48 });
+  /** 取 colorHex（可能含逗号分隔的多色）里的第一个颜色作为色盘/输入框的值 */
+  const [draft, setDraft] = useState({ hex: primaryColor(filters.colorHex), tol: filters.colorTol ?? 48 });
   const interactedRef = useRef(false);
   // 色号输入框的文本（允许中间态如 "ff4"，凑满 6 位合法十六进制才提交筛选）
-  const [hexText, setHexText] = useState((filters.colorHex || '#f97316').replace('#', ''));
+  const [hexText, setHexText] = useState(primaryColor(filters.colorHex).replace('#', ''));
   // 屏幕吸管（桌面端）：截图覆盖层实现「左键取色 / 右键取消」；浏览器端退回 EyeDropper API
   const eyeDropperOk = typeof (window as { EyeDropper?: unknown }).EyeDropper === 'function';
   const [picking, setPicking] = useState(false);
@@ -291,17 +297,30 @@ export default function FilterBar({
 
   // 外部筛选变化（清空 / 来自大图“找同色系”等）时同步草稿，并清掉“已交互”标记
   useEffect(() => {
-    setDraft({ hex: filters.colorHex || '#f97316', tol: filters.colorTol ?? 48 });
-    setHexText((filters.colorHex || '#f97316').replace('#', '').toLowerCase());
+    const first = primaryColor(filters.colorHex);
+    setDraft({ hex: first, tol: filters.colorTol ?? 48 });
+    setHexText(first.replace('#', '').toLowerCase());
     if (!filters.colorHex) interactedRef.current = false;
   }, [filters.colorHex, filters.colorTol]);
-  // 拖动/选色后静止 150ms 提交
+  // 拖动/选色后静止 150ms 提交：多色组合时只替换第一个颜色，其余保留
   useEffect(() => {
     if (!interactedRef.current) return;
-    const t = setTimeout(() => onChange({ colorHex: draft.hex, colorTol: draft.tol, hue: '' }), 150);
+    const t = setTimeout(() => {
+      const list = String(filters.colorHex || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const next = list.length > 1 ? [draft.hex, ...list.slice(1)] : [draft.hex];
+      onChange({ colorHex: next.join(','), colorTol: draft.tol, hue: '' });
+    }, 150);
     return () => clearTimeout(t);
   }, [draft.hex, draft.tol]);
 
+  // 多色组合：colorHex 用逗号分隔多个颜色（每个颜色都要出现在画面里才算命中）
+  const colorList = (filters.colorHex || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
   /* 已生效筛选 → 可移除 chips（有筛选时才出现，不占常驻空间） */
   const chips: { label: string; swatch?: string; clear: () => void }[] = [];
   if (filters.favorite !== 'all')
@@ -330,8 +349,15 @@ export default function FilterBar({
   filters.bucket.forEach((b) =>
     chips.push({ label: BUCKET_LABELS[b] || b, clear: () => onChange({ bucket: filters.bucket.filter((x) => x !== b) }) })
   );
-  if (filters.colorHex)
-    chips.push({ label: filters.colorHex.toUpperCase(), swatch: filters.colorHex, clear: () => onChange({ colorHex: '' }) });
+  if (colorList.length)
+    chips.push({
+      label:
+        colorList.length > 1
+          ? i18n.t('kd4a1b7d4', { p0: colorList.length, p1: colorList.map((c) => c.toUpperCase()).join(' + ') })
+          : colorList[0].toUpperCase(),
+      swatch: colorList[0],
+      clear: () => onChange({ colorHex: '' }),
+    });
   if (selectedHues.length) {
     const h = HUES.find((x) => x.v === selectedHues[0]);
     const label =
@@ -631,9 +657,9 @@ export default function FilterBar({
 
         <Drop
           label={i18n.t('k6b36c6f7')}
-          active={!!filters.colorHex || !!selectedHues.length}
-          badge={selectedHues.length || (filters.colorHex ? 1 : undefined)}
-          swatch={filters.colorHex || undefined}
+          active={colorList.length > 0 || !!selectedHues.length}
+          badge={selectedHues.length || (colorList.length || undefined)}
+          swatch={colorList[0] || undefined}
           open={openKey === 'color'}
           onToggle={() => toggleDrop('color')}
         >
@@ -726,6 +752,33 @@ export default function FilterBar({
               onClick={startPick}
             >
               {picking ? i18n.t('k6ebd1c8e') : (<><IconEyedropper size={13} /> {i18n.t('ke705a4cd')}</>)}
+            </button>
+          </div>
+          {/* 多色组合：最多 3 个颜色，命中要求每个颜色都在画面里（Eagle 式配色搜索） */}
+          <div className="sec-label" style={{ marginTop: 14 }}>
+            {i18n.t('kd4a1b7d1')}
+          </div>
+          <div className="hue-row">
+            {colorList.map((c) => (
+              <button
+                key={c}
+                type="button"
+                className="hue-chip on"
+                style={{ background: c, color: '#fff', fontSize: 11, lineHeight: 1, textShadow: '0 1px 2px rgba(0,0,0,.7)' }}
+                title={i18n.t('kd4a1b7d3', { p0: c.toUpperCase() })}
+                aria-label={i18n.t('kd4a1b7d3', { p0: c.toUpperCase() })}
+                onClick={() => onChange({ colorHex: colorList.filter((x) => x !== c).join(',') })}
+              >
+                ×
+              </button>
+            ))}
+            <button
+              type="button"
+              className="chip"
+              disabled={colorList.length >= 3 || colorList.includes(draft.hex)}
+              onClick={() => onChange({ colorHex: [...colorList, draft.hex].join(','), colorTol: draft.tol, hue: '' })}
+            >
+              {i18n.t('kd4a1b7d2')}
             </button>
           </div>
           {cap && (

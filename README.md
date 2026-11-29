@@ -1,6 +1,6 @@
 # 图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.7.0-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.8.1-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-下载与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#7-架构与数据流)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#9-常用命令)
@@ -53,7 +53,7 @@ Windows 桌面端（Electron）＋ 本地服务（Node）＋ Web UI，同一套�
 每个 Release 说明里都带有该安装包的 **SHA256**，下载后先核对：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.7.0.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.8.1.exe SHA256
 ```
 
 输出的哈希与 Release 说明里的一致才可以安装；不一致说明下载不完整或被替换，请重新下载。
@@ -121,10 +121,10 @@ flowchart LR
 ### 4.2 搜索与筛选
 
 - **搜索语法**：`tag:` / `color:` / `rating:>=4` / `folder:` / `kind:video` / `is:favorite` / `is:unseen`，可与关键词混写
-- **筛选维度**：标签、收藏、横竖、已看、星级、类型、待整理、来源、分辨率档（sd / fhd / 2k / 4k）、12 段色相 + 黑白灰、精确色号（带容差、系统取色器）
+- **筛选维度**：标签、收藏、横竖、已看、星级、类型、待整理、来源、分辨率档（sd / fhd / 2k / 4k）、12 段色相 + 黑白灰、精确色号（带容差、系统取色器、**2–3 色组合**：每个颜色都必须真的出现在画面里）
 - **排序 11 项**：最新入库、名称 A→Z / Z→A、推荐（偏好 + 评分）、我的星级优先、评分排序、低分优先、最早入库、分辨率最高、文件最大、随机；文件夹内另可手动排序
 - **保存筛选器**：把当前搜索 + 筛选 + 排序存成「筛选现场」，侧栏一键回到现场，可编辑 / 覆盖 / 删除
-- **三种专用搜索页**：语义搜索（CLIP 向量 / AI 抽词）、按图搜相似（pHash）、按色系搜
+- **三种专用搜索页**：语义搜索（CLIP 向量 / AI 抽词）、按图搜相似（CLIP 语义 + DINOv2 实例双路融合，裁剪 / 换角度 / 调色也认得出；模型都没就绪时退回 pHash）、按色系搜（单色或 2–3 色组合）
 - **标记已看**：可把当前筛选结果整批标记为已看
 - **截图入库**入口就在筛选栏（全局 `Ctrl+Shift+S`）
 
@@ -167,7 +167,7 @@ flowchart LR
 - **素材工具箱 5 个页签**：检查器、OCR、版本历史、多区域裁切、修复
 - **版本历史**：覆盖写回前自动备份原文件，可回滚；恢复时当前版本也会先备份
 - **批量操作**：批量裁切、批量调色、批量改信息（星级 / 色标 / 收件箱 / 标签 / 备注）、批量重命名（模板）、批量 OCR
-- **画质增强**：按标准（低于阈值自动收录）批量超分；内置模型逐个安装、AI 放大（Real-ESRGAN / CUGAN，ncnn + Vulkan）、Swin2SR（ONNX / CPU）、可接线上增强服务
+- **画质增强**：按标准（低于阈值自动收录）批量超分；**自动档先识别照片 / 动漫 / 产品 / 截图 / 文档 / 暗光 / 噪点（含画面内容：人物、风景、产品…），再选模型与锐化强度**——照片走 Real-ESRGAN 4×、动漫走 anime 6B 专用网络、截图文档走插值重采样；也可手动指定。内置模型逐个安装、AI 放大（Real-ESRGAN / CUGAN，ncnn + Vulkan）、Swin2SR（ONNX / CPU）、可接线上增强服务
 - **视频 / 音频**：视频裁剪导出、转 GIF / WebM、抓当前帧作封面
 - **色板**：从图片抽主色，导出 ASE 或 PNG 色卡
 - **对比**：两张并排对比、二选一对决
@@ -210,13 +210,16 @@ flowchart LR
 | 能力 | 跑在哪 | 说明 |
 | --- | --- | --- |
 | CLIP 语义搜索 | 本地 | 约 90MB ONNX 模型；英文语料，中文查询弱对齐；小库分桶扫描、大库 HNSW |
+| DINOv2 实例检索 | 本地 | 约 22MB ONNX（ViT-S/14，384 维）；同一物体换角度 / 裁剪 / 调色余弦仍有 0.7+，与 CLIP 语义两路融合做以图搜图 |
+| 内容识别 | 本地 | CLIP 零样本分 11 类（人物 / 风景 / 产品 / 食物 / 动物 / 建筑 / 交通 / 植物 / 活动 / 动漫 / 文档），用于选增强模型、打标与搜索结果重排 |
 | 相似图 / 语义去重 | 本地 | CLIP 余弦 + pHash，可按阈值调 |
+| 本地零样本打标 | 本地 | 100+ 具体名词标签 + 内容类型先验；整图 + 中心裁剪双视角打分；产品类标签必须由内容识别确认，人像不会被误打成产品 |
 | OCR | 本地（仅 Windows） | 走系统 OCR 引擎，结果受系统语言包影响；其它平台返回不可用 |
-| 画质分 / 主色 / 主体 | 本地 | 清晰度打分、主色提取、显著性主体检测 |
-| 自动标签 / 描述 | 远程或本地 Ollama | OpenAI 兼容接口，支持多供应商配置档案 |
+| 画质分 / 主色 / 主体 | 本地 | 清晰度打分、主色提取（MMCQ + OKLab）、显著性主体检测 |
+| 自动标签 / 描述 | 远程或本地 Ollama | OpenAI 兼容接口，支持多供应商配置档案；视觉模型结构化输出，人像场景禁用产品类词 |
 | 适配度评分 / 知识库 | 远程或本地 | 从「删除原因」反馈学习打分权重，`/api/kb/rescore` 重算 |
 | 夜间批处理 | 远程或本地 | 设定时段自动跑 AI 批处理，导入进行中自动让路 |
-| 超分 / 增强 | 本地 | Real-ESRGAN、CUGAN、Swin2SR；GPU 不可用时自动回落 CPU |
+| 超分 / 增强 | 本地 | Real-ESRGAN（通用 4× / 快速 / anime 6B）、CUGAN、Swin2SR；GPU 不可用时自动回落 CPU |
 
 - **供应商**：内置 DeepSeek、OpenAI、通义千问（百炼）、智谱 GLM、Ollama 预设，也可填自定义 `baseUrl`；配置档案可保存多套并一键切换
 - **多模型 / 视觉模型**：可手填模型名，也可从接口拉取模型列表；视觉模型单独选
@@ -414,7 +417,7 @@ flowchart TB
 
 > 库目录名强制 ASCII：Windows 中文路径下 `node:sqlite` 会泄漏句柄。
 
-**主要数据表**：`images`（主表，含 phash / taken_at / viewed_at）、`folders`（物化路径 + 磁盘锚点 + 隐私锁）、`image_folders`（一图多夹）、`item_tags`（标签倒排，触发器同步）、`tag_meta` / `tag_alias`、`trash`、`edit_history`（撤销栈 + 重做栈）、`edit_ops`（非破坏操作链）、`jobs` / `op_log`（任务与可撤销操作）、`ai_desc` / `clip_vec` / `image_quality` / `image_ocr`、`image_annotations` / `image_comments` / `image_notes`、`playlists` / `smart_folders` / `saved_filters` / `actions`、`feedback` / `kb_rules`、`schema_migrations` / `schema_flags`。
+**主要数据表**：`images`（主表，含 phash / taken_at / viewed_at）、`folders`（物化路径 + 磁盘锚点 + 隐私锁）、`image_folders`（一图多夹）、`item_tags`（标签倒排，触发器同步）、`tag_meta` / `tag_alias`、`trash`、`edit_history`（撤销栈 + 重做栈）、`edit_ops`（非破坏操作链）、`jobs` / `op_log`（任务与可撤销操作）、`ai_desc` / `clip_vec`（CLIP 语义向量）/ `dino_vec`（DINOv2 实例向量）/ `image_quality` / `image_ocr`、`image_annotations` / `image_comments` / `image_notes`、`playlists` / `smart_folders` / `saved_filters` / `actions`、`feedback` / `kb_rules`、`schema_migrations` / `schema_flags`。
 
 **常用环境变量**（完整清单见 `server/config.js`）：
 
@@ -425,6 +428,7 @@ flowchart TB
 | `TUKU_DEFAULT_STORAGE_DIR` | 首次运行的默认素材目录 |
 | `TUKU_MODEL_DIR` | AI 模型缓存目录（默认 `data/models`） |
 | `TUKU_CLIP` | `off` 时禁用 CLIP（不下载、不建模） |
+| `TUKU_DINO` | `off` 时禁用 DINOv2 实例特征（不下载、不建模，以图搜图退回 CLIP + 哈希） |
 | `TUKU_FORCE_CPU` | 强制 CPU 推理，禁用 GPU / DML |
 | `TUKU_THUMB_WIDTH` / `TUKU_THUMB_QUALITY` | 缩略图长边 / JPEG 质量（默认 640 / 82） |
 | `TUKU_UNDO_MAX_BYTES` | 撤销备份磁盘上限（默认 2 GiB） |
@@ -538,15 +542,15 @@ Get-Content release-build\release-body.md
 # 2 全量验证
 npm run verify
 # 3 提交
-git add -A && git commit -m "chore(release): v1.7.0"
+git add -A && git commit -m "chore(release): v1.8.1"
 # 4 打 tag 并推送（CI 会自动构建、生成 SHA256、发 Release）
-git tag v1.7.0
+git tag v1.8.1
 git push origin main --tags
 ```
 
 - tag 必须是 `v` + 版本号，且与 `package.json` 一致
 - CI 成功后 `/releases/latest` 就是这一版；客户端自动更新从这里取
-- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.7.0`
+- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.8.1`
 - `workflow_dispatch` 只能出 `rolling` 预发布，不能代替正式 tag
 
 ### 11.5 热更

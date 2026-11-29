@@ -5,6 +5,7 @@ import { LEGACY_DIRS, DATA_DIR } from './config.js';
 import { db, getSettings, getLibraryGeneration, getActiveLibrary, withTransaction } from './db.js';
 import { ingest, resyncImageMeta, removePhash } from './library.js';
 import * as clip from './clip.js';
+import * as dino from './lib/dino.js';
 import { invalidateQuality } from './quality.js';
 import { ingestMedia, isMediaPath, MEDIA_EXTS } from './lib/media.js';
 import { SCAN_IMAGE_EXTS } from './lib/media-kind.js';
@@ -478,6 +479,7 @@ export function purgeMissing() {
     }
     removePhash(row.id);
     clip.deleteEmbedding(row.id);
+    dino.deleteEmbedding(row.id);
     invalidateQuality(row.id);
   }
   invalidateMissingCache();

@@ -14,6 +14,7 @@ import { db } from '../db.js';
 import { computePHash } from '../phash.js';
 import { computeSubjectPHash } from './subject.js';
 import * as clip from '../clip.js';
+import * as dino from './dino.js';
 import { invalidateQuality } from '../quality.js';
 import { removeThumbFiles } from '../thumbs.js';
 import { getImage, indexPhash, ingest, toDTO, translateError, writeFileAtomic } from '../library.js';
@@ -856,6 +857,7 @@ export async function persistEdit(id, row, data, info, opts, tag) {
   ).run(info.width, info.height, data.length, newHash, objHash, fsMtime, id);
   if (newHash) indexPhash(id, newHash);
   if (clip.clipReady()) clip.reembed(id, absPath); // 内容已改变，重建深度特征
+  if (dino.dinoReady()) dino.reembed(id, absPath);
   invalidateQuality(id);
   await removeThumbFiles(id, row.thumb); // 旧缩略图过期，按需重生成
   return { item: toDTO(getImage(id)), savedPath: absPath, copied: false };

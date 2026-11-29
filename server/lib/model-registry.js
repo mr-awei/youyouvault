@@ -16,6 +16,7 @@ import path from 'node:path';
 import * as upscaler from '../ai-upscale.js';
 import * as srDeep from '../sr-deep.js';
 import * as clip from '../clip.js';
+import * as dino from './dino.js';
 import { MODEL_CATALOG, MODEL_GROUPS, catalogItem, mergeCatalog, summarizeCatalog } from './model-catalog.js';
 
 /** 递归求目录体积；单个文件被占用/无权限时跳过，不因为一个文件让整行显示 0 */
@@ -122,6 +123,15 @@ export function collectProbes() {
       ? { state: 'downloading', progress: clampProgress(dl.progress), message: dl.message || '', error: dl.error || '' }
       : {}),
   };
+  const dd = dino.downloadState;
+  probes['semantic:dinov2-small'] = {
+    installed: dino.dinoDownloaded(),
+    size: dirBytes(dino.dinoCacheDir()),
+    path: dino.dinoCacheDir(),
+    ...(dd.downloading
+      ? { state: 'downloading', progress: clampProgress(dd.progress), message: dd.message || '', error: dd.error || '' }
+      : {}),
+  };
 
   return probes;
 }
@@ -158,6 +168,14 @@ export function modelsSnapshot() {
       message: clip.downloadState.message || '',
     });
   }
+  if (dino.downloadState.downloading) {
+    items.push({
+      id: 'semantic:dinov2-small',
+      state: 'downloading',
+      progress: clampProgress(dino.downloadState.progress),
+      message: dino.downloadState.message || '',
+    });
+  }
   return { active: items.length, activeId: items[0]?.id || '', items };
 }
 
@@ -188,6 +206,9 @@ export async function installModel(id) {
   if (id === 'semantic:clip-vit-b32') {
     return await clip.startClipInstall();
   }
+  if (id === 'semantic:dinov2-small') {
+    return await dino.startInstall();
+  }
   return { ok: false, error: '这一项没有下载入口' };
 }
 
@@ -199,7 +220,7 @@ export function cancelModel(id) {
   if (id.startsWith('onnx:')) {
     return { ok: false, error: 'transformers 的下载不支持中止，请等它结束' };
   }
-  if (id === 'semantic:clip-vit-b32') {
+  if (id === 'semantic:clip-vit-b32' || id === 'semantic:dinov2-small') {
     return { ok: false, error: 'transformers 的下载不支持中止，请等它结束' };
   }
   return { ok: false, error: '这一项无法取消' };
@@ -218,6 +239,7 @@ export async function removeModel(id) {
   else if (id.startsWith('esrgan:')) await upscaler.removeCommunityModel(id);
   else if (id.startsWith('onnx:')) await srDeep.removeSrModel(id);
   else if (id === 'semantic:clip-vit-b32') await clip.removeClipModel();
+  else if (id === 'semantic:dinov2-small') await dino.removeModel();
   else return { ok: false, error: '这一项没有删除入口' };
 
   return { ok: true, ...listModels() };

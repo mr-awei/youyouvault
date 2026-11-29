@@ -75,6 +75,18 @@ export default function MaintenanceCard({ onLibraryChanged, onToast }: Props) {
     model: string;
     loadError: string;
   } | null>(null);
+  const [dino, setDino] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+    error: string;
+    indexed: number;
+    missing: number;
+    model: string;
+    ready: boolean;
+    loadError: string;
+    downloaded: boolean;
+  } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -84,6 +96,7 @@ export default function MaintenanceCard({ onLibraryChanged, onToast }: Props) {
     }
     api.missingFiles().then(setMissing).catch(quiet);
     api.clipStatus().then(setClip).catch(quiet);
+    api.dinoStatus().then(setDino).catch(quiet);
   }, [onToast]);
 
   useEffect(() => {
@@ -257,6 +270,13 @@ export default function MaintenanceCard({ onLibraryChanged, onToast }: Props) {
   const clipBackfill = () =>
     run('clip', async () => {
       const r = await api.clipBackfill();
+      onToast(r.message || i18n.t('k273e19cc', { p0: r.total ?? 0 }));
+    });
+
+  /* DINOv2 实例特征：以图搜图的第二路，缺特征时「同一物体不同角度」搜不到 */
+  const dinoBackfill = () =>
+    run('dino', async () => {
+      const r = await api.dinoBackfill();
       onToast(r.message || i18n.t('k273e19cc', { p0: r.total ?? 0 }));
     });
 
@@ -556,6 +576,40 @@ export default function MaintenanceCard({ onLibraryChanged, onToast }: Props) {
             onClick={clipBackfill}
           >
             {clip?.running ? i18n.t('k2b1eb887', { p0: clip.done, p1: clip.total }) : i18n.t('k9e023bdb')}
+          </button>
+        </div>
+      </div>
+
+      <div className="maint-missing">
+        <div style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.9 }}>
+          <b style={{ color: 'var(--text)' }}>{i18n.t('kd4a1b7c1')}</b>
+          {i18n.t('kd4a1b7c2')}
+          {dino?.loadError
+            ? i18n.t('kd4a1b7c6', { p0: dino.loadError })
+            : dino
+              ? i18n.t('kd4a1b7c3', {
+                  p0: dino.model || i18n.t('k2ea70917'),
+                  p1: dino.indexed,
+                  p2: dino.missing > 0 ? i18n.t('k3141ba9e', { p0: dino.missing }) : '',
+                })
+              : i18n.t('kd4a1b7c7')}
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+          <button
+            className="btn sm"
+            disabled={!!busy || !!dino?.loadError || dino?.running}
+            title={
+              dino?.loadError
+                ? i18n.t('k249bc4ea', { p0: dino.loadError })
+                : dino?.running
+                  ? i18n.t('k50609cf3')
+                  : busy
+                    ? i18n.t('k1d2a6b5a')
+                    : undefined
+            }
+            onClick={dinoBackfill}
+          >
+            {dino?.running ? i18n.t('kd4a1b7c5', { p0: dino.done, p1: dino.total }) : i18n.t('kd4a1b7c4')}
           </button>
         </div>
       </div>

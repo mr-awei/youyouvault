@@ -15,7 +15,9 @@ import { computePHash } from '../phash.js';
 import { isHighQualityTarget, planUpscaleStages } from './upscale-plan.js';
 import { runSrOnnx } from './onnx-superres.js';
 import { analyzeImageProfile, resolveAutoPlan } from './image-profile.js';
+import { classifyContent } from './content-kind.js';
 import * as clip from '../clip.js';
+import * as dino from './dino.js';
 import { getImage, indexPhash, removeFileRetry, toDTO, translateError, writeFileAtomic } from '../library.js';
 
 
@@ -30,6 +32,7 @@ import { getImage, indexPhash, removeFileRetry, toDTO, translateError, writeFile
 export const ENHANCE_MODELS = [
   { id: 'auto', label: '自动（按图片类型选算法）', desc: '先识别照片/动漫/截图/文档/产品图/暗光/噪点，再自动选 AI 超分或插值，并调整锐化强度', engine: 'auto', engineLabel: '自动分析 → 最优算法' },
   { id: 'onnxsr-realesrgan', label: 'AI 细节重建（照片）', desc: 'Real-ESRGAN 4× 重建纹理与边缘，自动下载模型（约 34MB），之后离线可用', engine: 'onnx-sr', engineLabel: 'AI 超分 + 锐化（首次自动下载模型）', srModel: 'realesrgan-x4' },
+  { id: 'onnxsr-anime', label: 'AI 线条重建（动漫 / 插画）', desc: 'Real-ESRGAN anime 6B 专用网络：线条干净、平涂不涂抹；首次自动下载约 9MB', engine: 'onnx-sr', engineLabel: 'AI 超分 + 锐化（首次自动下载模型）', srModel: 'realesrgan-anime' },
   { id: 'onnxsr-fast', label: 'AI 细节重建（快速）', desc: '轻量 Real-ESRGAN v3，CPU 也能较快补出细节；首次自动下载约 5MB', engine: 'onnx-sr', engineLabel: 'AI 超分 + 锐化（首次自动下载模型）', srModel: 'realesrgan-fast' },
   { id: 'sharp-standard', label: '标准增强（插值）', desc: '通用清晰放大，保留细节，适合大多数照片', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'lanczos3', sharpen: 0.6, blur: 0 },
   { id: 'sharp-anime', label: '二次元增强（插值）', desc: '保边去糊，线条更利落，适合插画/写真', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'lanczos3', sharpen: 1.0, blur: 0 },
@@ -149,6 +152,7 @@ export async function resyncImageMeta(id) {
   ).run(meta.width || 0, meta.height || 0, stat.size, phash, Math.round(stat.mtimeMs / 1000), id);
   if (phash) indexPhash(id, phash);
   if (clip.clipReady()) clip.reembed(id, row.abs_path);
+  if (dino.dinoReady()) dino.reembed(id, row.abs_path);
   invalidateQuality(id);
   await removeThumbFiles(id, row.thumb);
   return true;
@@ -164,14 +168,31 @@ async function enhanceImageInner(id, modelId, opts = {}) {
   if (!row || !row.abs_path) throw new Error('图片不存在');
   if (!fs.existsSync(row.abs_path)) throw new Error('本地文件不存在（可能已被移动或删除）');
   const profile = await analyzeImageProfile(row.abs_path);
-  const plan = resolveAutoPlan(profile);
+  // 内容识别依赖 CLIP 文本塔；没装/没加载完就退回纯像素类型，不为了增强强行下载模型
+  let content = null;
+  if (clip.clipReady() && clip.textEncoderReady()) {
+    try {
+      content = await classifyContent(row.abs_path);
+    } catch (err) {
+      console.warn('[enhance] 内容识别失败，回退像素分类：', err?.message || err);
+    }
+  }
+  const plan = resolveAutoPlan(profile, content);
   const result = await enhanceImageCore(id, plan.model, {
     ...opts,
     detail: plan.detail,
     denoise: plan.denoise,
     brighten: plan.brighten,
   });
-  return { ...result, auto: plan };
+  return {
+    ...result,
+    auto: {
+      ...plan,
+      content: content
+        ? { kind: content.kind, label: content.label, confidence: content.confidence }
+        : null,
+    },
+  };
 }
 
 async function enhanceImageCore(id, modelId, opts = {}) {
@@ -568,7 +589,8 @@ async function writeEnhancedBuffer(id, row, data, info) {
     'UPDATE images SET width = ?, height = ?, size_bytes = ?, phash = ?, fs_mtime = ? WHERE id = ?'
   ).run(info.width, info.height, data.length, newHash, bumpFsMtime(row), id);
   if (newHash) indexPhash(id, newHash);
-  if (clip.clipReady()) clip.reembed(id, row.abs_path); // 内容已改变，重建深度特征
+  if (clip.clipReady()) clip.reembed(id, row.abs_path);
+  if (dino.dinoReady()) dino.reembed(id, row.abs_path); // 内容已改变，重建深度特征
   invalidateQuality(id); // 清晰度缓存同步失效，下次分组时重算
   await removeThumbFiles(id, row.thumb);
   return toDTO(getImage(id));

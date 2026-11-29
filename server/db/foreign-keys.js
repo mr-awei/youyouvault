@@ -56,6 +56,7 @@ export const FK_TABLES = [
   { table: 'image_ocr', refs: [{ column: 'image_id', parent: 'images', action: 'CASCADE' }] },
   { table: 'image_quality', refs: [{ column: 'image_id', parent: 'images', action: 'CASCADE' }] },
   { table: 'clip_vec', refs: [{ column: 'image_id', parent: 'images', action: 'CASCADE' }] },
+  { table: 'dino_vec', refs: [{ column: 'image_id', parent: 'images', action: 'CASCADE' }] },
   { table: 'ai_desc', refs: [{ column: 'image_id', parent: 'images', action: 'CASCADE' }] },
   { table: 'edit_history', refs: [{ column: 'image_id', parent: 'images', action: 'CASCADE' }] },
   { table: 'edit_ops', refs: [{ column: 'image_id', parent: 'images', action: 'CASCADE' }] },

@@ -11,6 +11,7 @@ import { startBackupSchedule } from './lib/backup-schedule.js';
 import { getActiveLibrary, setImportPending, isImportPending } from './libraries.js';
 import { editJobStatus } from './edit-job.js';
 import * as clip from './clip.js';
+import * as dino from './lib/dino.js';
 import { importLocalImages, watchStorageDir, invalidateMissingCache } from './importer.js';
 import { sweepThumbTemp } from './bulk-import.js';
 import { prefetchPreviews } from './lib/preview-queue.js';
@@ -212,6 +213,7 @@ function startLocalImport(message = '扫描本地图片…') {
       // 批量导入不逐张建模（百万张会堆积上百万次推理），统一交给补算任务后台跑；
       // 延迟启动给用户紧接着的列表浏览让路（补算是重 CPU 任务）
       if (clip.clipReady()) setTimeout(() => clip.startBackfill(), 5_000);
+      if (dino.dinoReady()) setTimeout(() => dino.startBackfill(), 25_000);
       // 收尾后补跑排队中的扫描（新库的自动扫描）
       if (pendingImportMessage) {
         const next = pendingImportMessage;
@@ -284,6 +286,18 @@ function bootstrap() {
       if (clip.embeddingCount() < imageCount) setTimeout(() => clip.startBackfill(), 15_000);
     })
     .catch(() => {});
+  // DINOv2 实例特征（约 22MB）：以图搜图的「同一个东西」这一路。
+  // 排在 CLIP 之后加载，避免两个模型同时抢占首屏 CPU。
+  setTimeout(() => {
+    dino
+      .dinoLoad()
+      .then((r) => {
+        if (!r.ok) return console.log('[dino] 模型加载失败（实例检索暂不可用）：', r.error);
+        console.log('[dino] 模型就绪，已建模', dino.embeddingCount(), '张');
+        if (dino.embeddingCount() < imageCount) setTimeout(() => dino.startBackfill(), 20_000);
+      })
+      .catch(() => {});
+  }, 8_000);
   // 有记录却大面积缺缩略图（旧库合并进来 / thumbs 目录被清过）：直接按记录后台补，
   // 不走目录扫描 —— 扫描是 O(文件数)，补图是 O(缺图数)
   const thumbGap = scheduleThumbRebuild('启动检查');
@@ -483,6 +497,7 @@ export function buildApp({ desktop = false } = {}) {
     import: importState,
     enhance: enhanceJob.jobStatus(),
     clip: clip.backfillStatus(),
+    dino: dino.backfillStatus(),
     sr: srDeep.srStatus(),
     aiUp: aiUpscale.aiStatus(),
     // 批量裁切/调色以前只能各自 800ms 轮询，现在一起走 SSE 快照
@@ -739,22 +754,36 @@ export function buildApp({ desktop = false } = {}) {
       if (!row) return res.status(404).json({ error: '图片不存在' });
       const minCos = Math.max(0.5, Math.min(0.999, Number(req.query.minCos) || 0.9));
       const limit = Math.max(1, Math.min(120, Number(req.query.limit) || 60));
-      if (!clip.clipReady()) {
-        return res.status(503).json({ error: 'CLIP 模型尚未加载完成，稍后再试' });
+      if (!clip.clipReady() && !dino.dinoReady()) {
+        return res.status(503).json({ error: '本地视觉模型尚未加载完成，稍后再试' });
       }
-      let vec = clip.getEmbedding(id);
-      if (!vec) {
+      let vec = clip.clipReady() ? clip.getEmbedding(id) : null;
+      if (!vec && clip.clipReady()) {
         vec = await clip.embedImage(row.abs_path);
         clip.saveEmbedding(id, vec);
       }
-      const hits = await clip.topSimilar(vec, { k: limit, minCos, excludeId: id });
-      const cosById = new Map(hits.map((h) => [h.id, h.cos]));
-      const items = hits.length
+      // DINOv2 实例级向量：库里还没这张图时现算并入库（单张开销很小）
+      let dvec = dino.dinoReady() ? dino.getEmbedding(id) : null;
+      if (!dvec && dino.dinoReady()) {
+        dvec = await dino.embedImage(row.abs_path);
+        dino.saveEmbedding(id, dvec);
+      }
+      // 双路融合（DINO 管「同一个东西」、CLIP 管「同一类画面」），内容类型再重排
+      const kept = await search.nearestImages({ clipVec: vec, dinoVec: dvec, limit, minCos, excludeId: id });
+      const byId = new Map(kept.map((h) => [h.id, h]));
+      const items = kept.length
         ? db
-            .prepare(`SELECT * FROM images WHERE id IN (${hits.map(() => '?').join(',')})`)
-            .all(...hits.map((h) => h.id))
-            .sort((a, b) => cosById.get(b.id) - cosById.get(a.id))
-            .map((r) => ({ ...lib.toDTO(r), cos: +cosById.get(r.id).toFixed(4) }))
+            .prepare(`SELECT * FROM images WHERE id IN (${kept.map(() => '?').join(',')})`)
+            .all(...kept.map((h) => h.id))
+            .sort((a, b) => byId.get(b.id).score - byId.get(a.id).score)
+            .map((r) => {
+              const h = byId.get(r.id);
+              return {
+                ...lib.toDTO(r),
+                cos: h.clipCos ? +h.clipCos.toFixed(4) : undefined,
+                dinoCos: h.dinoCos ? +h.dinoCos.toFixed(4) : undefined,
+              };
+            })
         : [];
       res.json({ minCos, count: items.length, items });
     })

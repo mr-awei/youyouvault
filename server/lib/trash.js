@@ -5,6 +5,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { db, getSettings, withTransaction } from '../db.js';
 import * as clip from '../clip.js';
+import * as dino from './dino.js';
 import { invalidateQuality } from '../quality.js';
 import {
   clearPhashIndex,
@@ -146,6 +147,7 @@ export async function removeImage(id, { reason = '' } = {}) {
   }
   removePhash(id);
   clip.deleteEmbedding(id);
+  dino.deleteEmbedding(id);
   invalidateQuality(id);
   return { ok: true };
 }
@@ -433,6 +435,7 @@ export async function clearLibrary() {
       });
     }
     clip.deleteEmbedding(row.id);
+    dino.deleteEmbedding(row.id);
     invalidateQuality(row.id);
     // 有失败项时索引不能整表清空，逐个摘掉已删除的 id
     if (failed.length) removePhash(row.id);

@@ -64,7 +64,7 @@ test('纯色块界面判为截图，不交给 AI', async () => {
   assert.equal(resolveAutoPlan(p).model, 'sharp-standard');
 });
 
-test('白底主体判为产品图，走轻量 AI 并加强边缘', async () => {
+test('白底主体在内容未知时按白底照片处理，不下产品结论', async () => {
   const file = await make('product', 480, 320, '#ffffff', [
     { x: 140, y: 60, w: 200, h: 200, fill: '#2f6fd0' },
     { x: 180, y: 100, w: 120, h: 60, fill: '#8fc3ff' },
@@ -72,11 +72,35 @@ test('白底主体判为产品图，走轻量 AI 并加强边缘', async () => {
   const p = await analyzeImageProfile(file);
   assert.equal(p.kind, 'product');
   const plan = resolveAutoPlan(p);
+  assert.match(plan.model, /^onnxsr-/);
+  assert.ok(plan.detail > 1);
+  assert.notEqual(plan.label, '产品');
+});
+
+test('内容识别为人物时，即使像素规则像白底产品也按人物处理', async () => {
+  const file = await make('white-portrait', 480, 320, '#ffffff', [
+    { x: 140, y: 40, w: 200, h: 260, fill: '#2f6fd0' },
+  ]);
+  const p = await analyzeImageProfile(file);
+  assert.equal(p.kind, 'product');
+  const plan = resolveAutoPlan(p, { kind: 'person', label: '人物', confidence: 0.7 });
+  assert.match(plan.model, /^onnxsr-/);
+  assert.equal(plan.label, '人物');
+  assert.equal(plan.detail, 1);
+});
+
+test('内容识别确认产品时才用产品参数', async () => {
+  const file = await make('product-confirmed', 480, 320, '#ffffff', [
+    { x: 140, y: 60, w: 200, h: 200, fill: '#2f6fd0' },
+  ]);
+  const p = await analyzeImageProfile(file);
+  const plan = resolveAutoPlan(p, { kind: 'product', label: '产品', confidence: 0.7 });
   assert.equal(plan.model, 'onnxsr-fast');
+  assert.equal(plan.label, '产品');
   assert.ok(plan.detail > 1);
 });
 
-test('高饱和平涂判为动漫，锐化强度高于照片', async () => {
+test('高饱和平涂判为动漫，改用 anime 专用网络并加强线条锐化', async () => {
   const file = await make('anime', 480, 320, '#ffe066', [
     { x: 20, y: 20, w: 200, h: 130, fill: '#ff5d8f', stroke: '#111111', sw: 6 },
     { x: 250, y: 80, w: 200, h: 200, fill: '#38d9a9', stroke: '#111111', sw: 6 },
@@ -84,8 +108,9 @@ test('高饱和平涂判为动漫，锐化强度高于照片', async () => {
   const p = await analyzeImageProfile(file);
   assert.equal(p.kind, 'anime');
   const plan = resolveAutoPlan(p);
-  assert.equal(plan.model, 'onnxsr-fast');
-  assert.ok(plan.detail > 1.2);
+  // 照片模型会把平涂涂成油彩、把线条磨圆，动漫必须走 anime 6B
+  assert.equal(plan.model, 'onnxsr-anime');
+  assert.ok(plan.detail >= 1.2);
 });
 
 test('暗光图先提亮再超分', async () => {

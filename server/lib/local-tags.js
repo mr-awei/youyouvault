@@ -10,9 +10,11 @@
  * 但它是可选的；这条路径保证「没配 key / 断网」时自动标签不是不可用。
  */
 import * as clip from '../clip.js';
+import sharp from 'sharp';
 import { db } from '../db.js';
 import * as lib from '../library.js';
 import { analyzeImageProfile } from './image-profile.js';
+import { classifyContentVec } from './content-kind.js';
 
 /**
  * 标签清单：tag 是落到库里中文名，prompt 是给文本塔的英文短语。
@@ -146,16 +148,61 @@ function dot(a, b) {
   return s;
 }
 
-/** 图片类型 → 标签（photo 不打「照片」，太泛，反而污染标签体系） */
+/** 像素类型 → 标签。产品/动漫不在这里下结论：必须由内容识别确认，避免白底人像被打成产品 */
 const KIND_TAGS = {
   anime: '动漫',
   screenshot: '截图',
   document: '文档',
   graphic: '图形',
-  product: '产品图',
   lowlight: '夜景',
   noisy: '高噪点',
 };
+
+/**
+ * 产品类标签必须由内容识别确认：白底人像的 CLIP 分也会命中「白底图/产品图」，
+ * 这正是之前把人物打成产品的原因。人像/风景等一律过滤这些词。
+ */
+const PRODUCT_TAGS = new Set(['产品图', '白底图', '商品', '静物', '电商']);
+
+/**
+ * 内容类型 → 与之天然一致的标签。命中就加一点分：
+ * CLIP 在整图上判断「有个人/是张产品图」很稳，但具体标签之间常只差 0.01，
+ * 用内容类型做一次轻微先验，能把「人像」从「产品图」旁边拽回来。
+ */
+const CONTENT_BOOST = {
+  person: new Set(['人像', '多人合影', '自拍', '婚礼', '运动', '舞台']),
+  landscape: new Set(['风景', '海景', '山景', '天空', '日落', '雪景', '森林', '海滩', '湖泊', '瀑布', '草原', '沙漠', '城市天际线']),
+  product: new Set(['产品图', '白底图', '静物', '化妆品', '护肤品', '香水', '手表', '首饰']),
+  food: new Set(['食物', '咖啡', '饮品', '水果', '蛋糕', '面包', '火锅', '寿司', '面条', '烧烤', '茶', '酒']),
+  animal: new Set(['猫', '狗', '鸟', '野生动物', '宠物']),
+  architecture: new Set(['建筑', '室内', '室内设计', '厨房', '办公室', '桥梁', '城市天际线']),
+  vehicle: new Set(['交通工具', '飞机', '火车', '船', '自行车', '摩托车', '地铁']),
+  plant: new Set(['花', '花束', '植物', '盆栽', '森林']),
+  event: new Set(['婚礼', '婚礼现场', '舞台', '运动']),
+  anime: new Set(['动漫', '插画', '游戏', '3D 渲染', '抽象']),
+  document: new Set(['文档', '截图', '文字', '图表', '海报', '标志']),
+};
+const CONTENT_BOOST_VALUE = 0.03;
+
+/**
+ * 中心裁剪一份给 CLIP 的「第二视角」。
+ * 整图上小物体（商品、菜肴）占比太小，224 输入下特征会被背景稀释；
+ * 再取一次中心 62% 区域，两个视角各算一遍标签分取较高者（测试时增强）。
+ */
+async function centerCropBuffer(file) {
+  const meta = await sharp(file, { failOn: 'none' }).metadata();
+  const W = Number(meta.width) || 0;
+  const H = Number(meta.height) || 0;
+  if (W < 64 || H < 64) return null;
+  const w = Math.round(W * 0.62);
+  const h = Math.round(H * 0.62);
+  return sharp(file, { failOn: 'none' })
+    .extract({ left: Math.round((W - w) / 2), top: Math.round((H - h) / 2), width: w, height: h })
+    .resize(448, 448, { fit: 'inside' })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+}
+
 
 /**
  * 猜一张图的标签。
@@ -174,22 +221,70 @@ export async function guessTags(imageId, { top = 3, minCos = 0.24 } = {}) {
     clip.saveEmbedding(id, vec);
   }
   const vecs = await ensureLabelVecs();
-  const scores = LOCAL_TAGS.map((l, i) => ({ tag: l.tag, cos: dot(vec, vecs[i]) })).sort((a, b) => b.cos - a.cos);
+  let content = null;
+  try {
+    // 复用同一份图像向量，不再解码一次；文本原型已在 ensureLabelVecs 里就绪
+    content = await classifyContentVec(vec);
+  } catch {
+    /* 内容识别失败不影响 CLIP 标签 */
+  }
+  const scores = LOCAL_TAGS.map((l, i) => ({ tag: l.tag, cos: dot(vec, vecs[i]) }));
+  // 第二视角：中心裁剪再算一遍，取较高者（小主体图的标签召回明显更好）
+  try {
+    const buf = await centerCropBuffer(row.abs_path);
+    if (buf) {
+      const cropVec = await clip.embedImage(buf);
+      for (let i = 0; i < scores.length; i++) {
+        const cropCos = dot(cropVec, vecs[i]);
+        if (cropCos > scores[i].cos) scores[i].cos = cropCos;
+      }
+    }
+  } catch {
+    /* 裁剪失败（RAW/损坏文件）就只用整图 */
+  }
+  // 内容类型先验：与画面内容一致的标签轻微加分，避免「人像」被「产品图」压下去
+  if (content) {
+    const boost = CONTENT_BOOST[content.kind];
+    if (boost) {
+      for (const s of scores) if (boost.has(s.tag)) s.cos += CONTENT_BOOST_VALUE;
+    }
+  }
+  scores.sort((a, b) => b.cos - a.cos);
+  const sortedScores = scores.map((s) => ({ tag: s.tag, cos: Math.round(s.cos * 1000) / 1000 }));
   // 阈值卡在「至少有把握」的位置：低于阈值宁可不打标，也别往库里塞错的
-  const picked = scores.filter((s) => s.cos >= minCos).slice(0, Math.max(1, Math.min(8, top)));
+  const picked = sortedScores
+    .filter((s) => s.cos >= minCos)
+    .filter((s) => content?.kind === 'product' || !PRODUCT_TAGS.has(s.tag))
+    .slice(0, Math.max(1, Math.min(8, top)));
 
   // 统计标签不依赖 CLIP，准确率接近 100%，放在前面让搜索先命中
   const derived = [];
   try {
     const p = await analyzeImageProfile(row.abs_path);
-    if (KIND_TAGS[p.kind]) derived.push(KIND_TAGS[p.kind]);
+    // 有内容识别时以内容为准：白底商品常被像素规则读成文档/截图，白底人像又常被读成产品。
+    if (content) {
+      if (content.kind === 'document') {
+        derived.push('文档');
+        if (p.kind === 'screenshot') derived.push('截图');
+      } else if (content.kind === 'product') {
+        if (content.confidence >= 0.45) derived.push('产品');
+      } else {
+        derived.push(content.label);
+      }
+    } else if (KIND_TAGS[p.kind]) {
+      // 没有内容识别（文本塔不可用）时才退回像素类型
+      derived.push(KIND_TAGS[p.kind]);
+    }
+    // 技术缺陷与内容无关：夜景/噪点图同时也可以是人像或产品
+    if (p.kind === 'lowlight') derived.push('夜景');
+    if (p.kind === 'noisy') derived.push('高噪点');
     if (p.dominantColor && p.dominantColor !== '低饱和') derived.push(p.dominantColor);
     if (p.orientation !== '方图') derived.push(p.orientation);
   } catch {
     /* 文件读不了就只保留 CLIP 的结果 */
   }
   const tags = [...new Set([...derived, ...picked.map((p) => p.tag)])].slice(0, Math.max(3, top + 2));
-  return { tags, scores: scores.slice(0, 5) };
+  return { tags, scores: sortedScores.slice(0, 5) };
 }
 
 /**

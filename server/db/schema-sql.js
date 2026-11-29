@@ -136,6 +136,15 @@ CREATE TABLE IF NOT EXISTS clip_vec (
   created_at TEXT NOT NULL${fkTail('clip_vec')}
 );
 
+-- DINOv2 实例级特征（384 维）：与 CLIP 的语义向量并存，以图搜图时两路融合。
+-- 单独一张表而不是塞进 clip_vec：clip_vec 的 image_id 是主键，一张图只能存一路向量。
+CREATE TABLE IF NOT EXISTS dino_vec (
+  image_id INTEGER PRIMARY KEY,
+  dim INTEGER NOT NULL,
+  vec BLOB NOT NULL,
+  created_at TEXT NOT NULL${fkTail('dino_vec')}
+);
+
 CREATE TABLE IF NOT EXISTS image_quality (
   image_id INTEGER PRIMARY KEY,
   sharpness REAL NOT NULL,
@@ -354,6 +363,9 @@ END;
 -- 向量也要跟着走：去重回滚只删 images 行时，残留向量会让「相似图」把已删素材召回。
 CREATE TRIGGER IF NOT EXISTS trg_clip_vec_delete AFTER DELETE ON images BEGIN
   DELETE FROM clip_vec WHERE image_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dino_vec_delete AFTER DELETE ON images BEGIN
+  DELETE FROM dino_vec WHERE image_id = OLD.id;
 END;
 -- 画质分 / 标注 / OCR 同样是 image_id 主键：以前只在业务路径手工清，
 -- 去重回滚、批量淘汰、清空回收站这些硬删除会留下孤儿（画质分还会被「整理」页当有效数据读）。

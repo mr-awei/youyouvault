@@ -72,7 +72,14 @@ export const enhanceAPI = {
       message?: string;
       item: ImageItem;
       /** model=auto 时服务端识别出的图片类型与最终选用的算法 */
-      auto?: { model: string; kind: string; label: string; confidence: number; reason: string };
+      auto?: {
+        model: string;
+        kind: string;
+        label: string;
+        confidence: number;
+        reason: string;
+        content?: { kind: string; label: string; confidence: number } | null;
+      };
     }>('/api/enhance/' + id, {
       method: 'POST',
       body: JSON.stringify({ model, standard }),

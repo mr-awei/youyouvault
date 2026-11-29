@@ -11,6 +11,7 @@ import { clearThumbQueue } from './lib/thumb-queue.js';
 import { stopThumbRebuild } from './lib/thumb-rebuild.js';
 import { clearPreviewQueue } from './lib/preview-queue.js';
 import { resetVecCache } from './clip.js';
+import * as dino from './lib/dino.js';
 import { applyProxy } from './network.js';
 
 /**
@@ -140,6 +141,7 @@ export function activateLibrary(id) {
   // 新库导入会被旧库的哈希/向量误判成重复（ingest 甚至会按旧库 id 删图）
   initPhashIndex();
   resetVecCache();
+  dino.resetVecCache();
   // 隐私夹的解锁状态是「按文件夹 id」记的：换库后 id 会撞，必须清空，否则新库里同名 id 白给看
   resetPrivacy();
   // 库锁的解锁态同理按库 id 记：切走就重新锁上，切回来要再输一次密码

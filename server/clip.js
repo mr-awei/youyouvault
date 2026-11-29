@@ -20,30 +20,7 @@ import { createJob, finishJob } from './jobs.js';
 import { withDevicePreference } from './lib/onnx-device.js';
 import { openIndex } from './lib/clip-index.js';
 import { scanBuckets } from './lib/clip-scan.js';
-
-/**
- * 懒加载 @huggingface/transformers。
- *
- * 为什么不在顶层 import：这个 npm 包的 require 会立刻触发 onnxruntime-node 的原生二进制加载
- * （onnxruntime_binding.node → onnxruntime.dll → DirectML.dll 链式依赖）。用户机器缺 VC++ Runtime
- * 或杀毒软件拦截 DLL 时，服务进程会在启动阶段直接崩溃，主进程弹「本服务没能启动」的错误窗口。
- * 只有真正用到 AI 功能（CLIP 语义搜索 / SR 超分）时才加载，加载失败只让对应功能置灰。
- */
-let transformersPromise = null;
-async function getTransformers() {
-  if (!transformersPromise) {
-    transformersPromise = (async () => {
-      const mod = await import('@huggingface/transformers');
-      // 模型缓存放可写目录：打包版代码在只读 asar 内，指向 asar 会导致首次下载必挂
-      mod.env.cacheDir = MODEL_CACHE_DIR;
-      mod.env.allowLocalModels = false;
-      // 国内直连 huggingface.co 基本不通，默认走 hf-mirror 镜像；需要切换时设环境变量 CLIP_HUB_HOST
-      mod.env.remoteHost = process.env.CLIP_HUB_HOST || 'https://hf-mirror.com';
-      return mod;
-    })();
-  }
-  return transformersPromise;
-}
+import { getTransformers } from './lib/transformers.js';
 
 const MODEL_ID = 'Xenova/clip-vit-base-patch32';
 const DIM = 512;

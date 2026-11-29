@@ -22,7 +22,7 @@ import sharp from 'sharp';
  *   dominantColor: string, orientation: '横图'|'竖图'|'方图'
  * }} ImageProfile
  * @typedef {{
- *   model: string, kind: ImageKind, label: string, confidence: number,
+ *   model: string, kind: string, label: string, confidence: number,
  *   detail: number, denoise: boolean, brighten: number, reason: string
  * }} AutoPlan
  */
@@ -218,91 +218,67 @@ export async function analyzeImageProfile(absPath) {
  *
  * 关掉 AI 的两种场景很关键：文字多的截图/文档，AI 会把小字重绘成错字；
  * 纯色图形没有纹理可重建，跑 34MB 模型只是浪费时间和显存。
+ *
+ * content 来自 CLIP 内容识别（人物/风景/产品…）。有它时以内容为准：
+ * 白底人像很可能同时命中「白底 + 主体」的像素规则，但绝不能按产品图处理。
  * @param {ImageProfile} p
+ * @param {{kind:string, label:string, confidence:number}|null} [content]
  * @returns {AutoPlan}
  */
-export function resolveAutoPlan(p) {
+export function resolveAutoPlan(p, content = null) {
   const ramGB = os.totalmem() / 1024 ** 3;
   // 34MB 的 Real-ESRGAN 在 12GB 以下内存的机器上容易和浏览器互相挤爆，弱机退快速档
   const photoModel = ramGB >= 12 ? 'onnxsr-realesrgan' : 'onnxsr-fast';
-  switch (p.kind) {
-    case 'document':
-      return {
-        model: 'sharp-standard',
-        kind: p.kind,
-        label: p.label,
-        confidence: p.confidence,
-        detail: 1,
-        denoise: false,
-        brighten: 1,
-        reason: '文字/文档：改用插值保边，避免 AI 重绘小字',
-      };
-    case 'screenshot':
-    case 'graphic':
-      return {
-        model: 'sharp-standard',
-        kind: p.kind,
-        label: p.label,
-        confidence: p.confidence,
-        detail: 1,
-        denoise: false,
-        brighten: 1,
-        reason: '截图/图形：没有可重建的纹理，插值 + 锐化更干净',
-      };
-    case 'anime':
-      return {
-        model: 'onnxsr-fast',
-        kind: p.kind,
-        label: p.label,
-        confidence: p.confidence,
-        detail: 1.3,
-        denoise: false,
-        brighten: 1,
-        reason: '动漫/插画：轻量 AI 超分 + 更强的线条锐化',
-      };
-    case 'product':
-      return {
-        model: 'onnxsr-fast',
-        kind: p.kind,
-        label: p.label,
-        confidence: p.confidence,
-        detail: 1.15,
-        denoise: false,
-        brighten: 1,
-        reason: '产品图：AI 补细节，同时加强主体边缘，避免发灰',
-      };
-    case 'lowlight':
-      return {
-        model: photoModel,
-        kind: p.kind,
-        label: p.label,
-        confidence: p.confidence,
-        detail: 0.9,
-        denoise: false,
-        brighten: 1.08,
-        reason: '暗光：先提亮再超分，锐化收一点避免放大噪点',
-      };
-    case 'noisy':
-      return {
-        model: 'onnxsr-fast',
-        kind: p.kind,
-        label: p.label,
-        confidence: p.confidence,
-        detail: 0.8,
-        denoise: true,
-        brighten: 1,
-        reason: '高噪点：先轻度抑噪再超分，降低锐化避免噪点被当细节',
-      };
-    default:
-      return {
-        model: photoModel,
-        kind: p.kind,
-        label: p.label,
-        confidence: p.confidence,
-        detail: 1,
-        denoise: false,
-        brighten: 1,
-        reason: '照片：AI 重建纹理与边缘，再做亮度通道锐化',
-      };
+  const ck = content?.kind || '';
+  /** @type {(model:string, detail:number, reason:string, label?:string) => AutoPlan} */
+  const make = (model, detail, reason, label) => ({
+    model,
+    kind: ck || p.kind,
+    label: label || content?.label || p.label,
+    confidence: content?.confidence ?? p.confidence,
+    detail,
+    denoise: false,
+    brighten: 1,
+    reason,
+  });
+
+  let plan;
+  if (ck === 'document') {
+    plan = make('sharp-standard', 1, '文档/截图：改用插值保边，避免 AI 重绘小字', '文档');
+  } else if (ck === 'person') {
+    plan = make(photoModel, 1, '人物：AI 重建皮肤与发丝，锐化保持克制，避免毛孔噪点被放大', '人物');
+  } else if (ck === 'landscape') {
+    plan = make(photoModel, 1.05, '风景：AI 重建远景纹理与边缘，轻微加强清晰度', '风景');
+  } else if (ck === 'product') {
+    plan = make('onnxsr-fast', 1.15, '产品图：AI 补细节，同时加强主体边缘，避免发灰', '产品');
+  } else if (ck === 'anime' || (!ck && p.kind === 'anime')) {
+    // 动漫/插画用 anime6B 专用网络：照片模型会把平涂涂成油彩、把线条磨圆
+    plan = make('onnxsr-anime', 1.2, '动漫/插画：anime 6B 专用网络重建线条，再适度锐化', '动漫');
+  } else if (ck) {
+    plan = make(photoModel, 1, `${content?.label || '画面'}：AI 重建纹理与边缘，再做亮度通道锐化`, content?.label);
+  } else if (p.kind === 'document' || p.kind === 'screenshot' || p.kind === 'graphic') {
+    plan = make('sharp-standard', 1, '截图/图形：没有可重建的纹理，插值 + 锐化更干净');
+  } else if (p.kind === 'product') {
+    // 没有内容识别时不下「产品」结论，只当作白底照片处理，宁可少打标也不要打错
+    plan = make(photoModel, 1.1, '白底主体：AI 重建纹理与边缘，并加强主体清晰度', '白底图');
+  } else if (p.kind === 'lowlight') {
+    plan = make(photoModel, 0.9, '暗光：先提亮再超分，锐化收一点避免放大噪点');
+  } else if (p.kind === 'noisy') {
+    plan = make('onnxsr-fast', 0.8, '高噪点：先轻度抑噪再超分，降低锐化避免噪点被当细节');
+  } else {
+    plan = make(photoModel, 1, '照片：AI 重建纹理与边缘，再做亮度通道锐化');
   }
+
+  // 技术缺陷是「修饰」而不是「类型」：人物/产品同样可能暗、可能噪
+  if (p.kind === 'lowlight') {
+    plan.brighten = 1.08;
+    plan.detail = Math.min(plan.detail, 0.95);
+    plan.reason += '；先提亮再超分';
+  }
+  if (p.kind === 'noisy') {
+    plan.denoise = true;
+    plan.detail = Math.min(plan.detail, 0.85);
+    plan.reason += '；先抑噪再超分';
+  }
+  return plan;
 }

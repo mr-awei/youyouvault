@@ -317,9 +317,10 @@ async function toDataUrl(imagePath, maxSize = 1024) {
 const VISION_SCHEMA = `输出严格 JSON（不要输出其他内容）：
 {
   "subject": "具体主体，如：穿白色礼服的女性 / 蓝色不锈钢保温杯 / 橘猫",
+  "content": "画面内容类型，必须是 person / landscape / product / food / animal / architecture / event / document / anime / other 之一",
   "scene": "具体场景，如：舞台演出 / 咖啡馆桌面 / 城市夜景街道",
   "description": "80 字以内的客观描述：主体、动作、场景、光线与色调",
-  "tags": ["10-16 个中文标签，按「主体 → 场景 → 动作/状态 → 颜色 → 材质 → 风格 → 用途」的顺序；必须是具体名词或短语（2-8 字），例如：保温杯、不锈钢、白色、产品图、咖啡馆、侧光、浅景深；禁止出现：图片、照片、素材、画面、内容、摄影、其他；不要 # 号、不要标点、不要人名（已有标签给出的除外）"],
+  "tags": ["10-16 个中文标签，按「主体 → 场景 → 动作/状态 → 颜色 → 材质 → 风格 → 用途」的顺序；必须是具体名词或短语（2-8 字），例如：保温杯、不锈钢、白色、产品图、咖啡馆、侧光、浅景深；禁止出现：图片、照片、素材、画面、内容、摄影、其他；不要 # 号、不要标点、不要人名（已有标签给出的除外）。如果主体是人，禁止输出：产品、商品、电商、静物、白底图——只有无人物主体的商品棚拍才允许产品类标签"],
   "text": "画面中清晰可读的文字（没有就留空字符串）",
   "issues": ["作为素材可能让人不满意的点，如：模糊、噪点多、分辨率低、有水印或平台 Logo、构图歪、截取不全、色调暗沉、主体不符预期、重复画面"],
   "quality": 0-100 的整数综合画质分
@@ -451,20 +452,26 @@ export async function analyzeImage(imageId) {
   const issues = Array.isArray(result.issues) ? result.issues : [];
   const quality = Number(result.quality) || 0;
   const aiTags = normalizeAiTags(result.tags);
+  // 模型自己也可能把人物图说成产品：内容类型是 person 时，产品类标签一律剔除
+  const contentKind = String(result.content || '').toLowerCase();
+  const filteredTags =
+    contentKind === 'person'
+      ? aiTags.filter((t) => !/产品|商品|电商|白底|静物|packshot|product/i.test(t))
+      : aiTags;
   // 有可读文字时补一个「含文字」，搜索/筛选能直接用；文字内容本身放描述，避免把整句当标签
-  if (ocrText && !aiTags.includes('含文字')) aiTags.push('含文字');
+  if (ocrText && !filteredTags.includes('含文字')) filteredTags.push('含文字');
 
   // 「AI 看图打标」要真的写标签：以前只落 ai_desc 描述，界面叫打标却拿不到任何标签。
   // 追加合并、不覆盖用户已有标签；images.tags 的触发器会自动同步 item_tags 倒排表。
   // 允许用设置关掉（aiAutoTags=false），避免在不希望 AI 改标签的库里悄悄写入。
   let writtenTags = 0;
-  if (aiTags.length && getSettings().aiAutoTags !== false) {
+  if (filteredTags.length && getSettings().aiAutoTags !== false) {
     const existing = String(row.tags || '')
       .split(/[,，]/)
       .map((t) => t.trim())
       .filter(Boolean);
     const merged = existing.slice();
-    for (const t of aiTags) {
+    for (const t of filteredTags) {
       if (!merged.some((x) => x.toLowerCase() === t.toLowerCase())) merged.push(t);
     }
     writtenTags = merged.length - existing.length;
@@ -481,7 +488,7 @@ export async function analyzeImage(imageId) {
        quality = excluded.quality, model = excluded.model, created_at = excluded.created_at`
   ).run(imageId, description, issues.join(','), quality, model, new Date().toISOString());
 
-  return { imageId, description, issues, quality, model, tags: aiTags, tagsWritten: writtenTags };
+  return { imageId, description, issues, quality, model, tags: filteredTags, tagsWritten: writtenTags };
 }
 
 export function getAiDesc(imageId) {

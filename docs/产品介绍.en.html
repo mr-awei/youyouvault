@@ -249,7 +249,9 @@
       <ul>
         <li><b>Chinese substring search</b>: no tokenisation — two characters match anywhere in title, tags or notes.</li>
         <li><b>Semantic search</b>: describe the scene ('seaside sunset backlit') instead of guessing a filename.</li>
-        <li><b>Search by similar image / by colour</b>: hand it a reference image or a hex colour and find what looks close.</li>
+        <li><b>Local zero-shot tagging</b>: Chinese tags by picture content (people / landscape / product / food / anime…) with no AI account and no network; preview first, then write.</li>
+        <li><b>Search by similar image</b>: CLIP semantics fused with DINOv2 instance features — the same object is found across angles, crops and colour shifts.</li>
+        <li><b>Search by colour</b>: one hex, or a 2–3 colour combo where every colour must actually appear in the frame.</li>
         <li><b>Search text inside images (OCR)</b>: text in screenshots, documents and posters is searchable too (Windows).</li>
         <li><b>Combined filters</b>: folder + tags + rating + format + resolution tier + colour, narrowing as you stack them.</li>
         <li><b>Saved filters</b>: store the whole search as a 'scene' and jump back to the same screen in one click.</li>
@@ -275,7 +277,7 @@
       <h3>Edit <span class="tag">one step back when you fumble</span></h3>
       <p class="sub">A library shouldn't be a read-only album; everyday edits belong right here.</p>
       <ul>
-        <li><b>Crop / rotate / grade / erase / annotate / upscale</b>.</li>
+        <li><b>Crop / rotate / grade / erase / annotate / AI upscale</b>: upscaling classifies photo / anime / product / screenshot / low-light / noisy first, then picks the model and sharpening (anime goes through the dedicated anime 6B network so line art isn't smeared).</li>
         <li><b>Non-destructive editing</b>: the original never changes — edits are an operation log you can undo any time; only 'apply to negative' writes back.</li>
         <li><b>Undo / redo</b>: 200 steps and a 2 GB budget by default; every version can be rolled back.</li>
         <li><b>Batch work</b>: batch crop, batch grade, batch rename, batch metadata, batch OCR.</li>
@@ -501,7 +503,7 @@
 </div>
 
 <div class="foot">
-  TuKu 1.7.0 · Docs updated 2026-11-28 · Benchmarks are medians of 5 samples on Windows with a 20,000-asset library.<br> Features and shortcuts follow the in-app <b>F1</b> tutorial, which this page tracks.
+  TuKu 1.8.1 · Docs updated 2026-11-29 · Benchmarks are medians of 5 samples on Windows with a 20,000-asset library.<br> Features and shortcuts follow the in-app <b>F1</b> tutorial, which this page tracks.
 </div>
 
 </div>

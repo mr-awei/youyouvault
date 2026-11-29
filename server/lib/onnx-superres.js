@@ -57,6 +57,20 @@ export const SR_ONNX_MODELS = Object.freeze([
     tileGpu: 256,
     tileCpu: 160,
   },
+  {
+    id: 'realesrgan-anime',
+    label: '动漫线条重建（Real-ESRGAN anime 6B 4×）',
+    desc: '二次元专用 6B 网络：线条干净、平涂不被纹理化，照片模型在插画上会「涂抹」；首次自动下载约 9MB',
+    file: 'realesrgan_x4plus_anime_6b_w16.onnx',
+    repoPath: 'realesrgan_x4plus_anime_6b_w16.onnx',
+    pinKey: 'openpixels-app/browser-models/realesrgan_x4plus_anime_6b_w16.onnx',
+    bytes: 9_023_048,
+    sha256: '26e4edb17ecd25676f58ffca1af3352cbd928bd4bc2eaec1461b7b72be0a2c41',
+    /** anime6B 是紧凑 RRDBNet，感受野比 x4plus 小，padding 给 16 就够 */
+    pad: 16,
+    tileGpu: 256,
+    tileCpu: 192,
+  },
 ]);
 
 const MODEL_DIR = path.join(MODEL_CACHE_DIR, 'realesrgan-onnx');
