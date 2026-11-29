@@ -264,7 +264,7 @@ export default function EnhanceSection({ settings, patch, onToast }: Props) {
       <Select
         className="select"
         style={{ width: '100%' }}
-        value={settings.enhance?.model || 'sharp-standard'}
+        value={settings.enhance?.model || 'auto'}
         onChange={(v) => patch({ enhance: { ...settings.enhance, model: v } })}
       >
         <optgroup label={i18n.t('ka86133b1')}>

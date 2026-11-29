@@ -12,21 +12,29 @@ import { pushEditBackup } from './undo.js';
 import { aiModelOf, communityModelOf, cuganInstalled, isAiModel, isCommunityModel, listCuganModels, runUpscale } from '../ai-upscale.js';
 import { runSr, srModelOf } from '../sr-deep.js';
 import { computePHash } from '../phash.js';
+import { isHighQualityTarget, planUpscaleStages } from './upscale-plan.js';
+import { runSrOnnx } from './onnx-superres.js';
+import { analyzeImageProfile, resolveAutoPlan } from './image-profile.js';
 import * as clip from '../clip.js';
 import { getImage, indexPhash, removeFileRetry, toDTO, translateError, writeFileAtomic } from '../library.js';
 
 
-/** 内置增强模型：全部基于 sharp 的插值 + 锐化，离线可用、无外部依赖。
- *  放大倍数完全由用户设定的目标分辨率决定，不再有档位上限；
- *  模型只决定插值核与锐化风格。
+/** 内置增强模型。
  *
- *  必须标明这是**插值放大**：像素变多但不会合成新细节，和 AI 超分是两件事。
- *  以前四档都叫「标准增强 / 细节强化」，用户以为是 AI 模型，放大后觉得「糊还是糊」。 */
+ *  前两档是**真正的 AI 超分**（Real-ESRGAN，ONNX Runtime）：用神经网络重建纹理与边缘，
+ *  再做亮度通道锐化 + 局部对比；模型首次使用按 sha256 校验后下载，之后离线可用，
+ *  不需要另外安装 Vulkan 运行库。参考 xinntao/Real-ESRGAN（BSD-3-Clause）官方推理脚本：
+ *  分块推理 + overlap 去接缝、4× 输出盒式降采样、只在 Y 通道做 unsharp / clarity。
+ *  后四档是传统的 sharp 插值 + 锐化，作为离线 / 低配环境的回退，并如实标注
+ *  「插值放大（非 AI 超分）」——以前默认就是插值，用户以为已经增强，结果只是像素变多。 */
 export const ENHANCE_MODELS = [
-  { id: 'sharp-standard', label: '标准增强', desc: '通用清晰放大，保留细节，适合大多数照片', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'lanczos3', sharpen: 0.6, blur: 0 },
-  { id: 'sharp-anime', label: '二次元增强', desc: '保边去糊，线条更利落，适合插画/写真', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'lanczos3', sharpen: 1.0, blur: 0 },
-  { id: 'sharp-soft', label: '柔和增强', desc: '照片风，抑制噪点与锯齿，过渡更平滑', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'cubic', sharpen: 0.2, blur: 0.5 },
-  { id: 'sharp-detail', label: '细节强化', desc: '锐度更强，观感更锐利（可能略显生硬）', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'lanczos3', sharpen: 1.4, blur: 0 },
+  { id: 'auto', label: '自动（按图片类型选算法）', desc: '先识别照片/动漫/截图/文档/产品图/暗光/噪点，再自动选 AI 超分或插值，并调整锐化强度', engine: 'auto', engineLabel: '自动分析 → 最优算法' },
+  { id: 'onnxsr-realesrgan', label: 'AI 细节重建（照片）', desc: 'Real-ESRGAN 4× 重建纹理与边缘，自动下载模型（约 34MB），之后离线可用', engine: 'onnx-sr', engineLabel: 'AI 超分 + 锐化（首次自动下载模型）', srModel: 'realesrgan-x4' },
+  { id: 'onnxsr-fast', label: 'AI 细节重建（快速）', desc: '轻量 Real-ESRGAN v3，CPU 也能较快补出细节；首次自动下载约 5MB', engine: 'onnx-sr', engineLabel: 'AI 超分 + 锐化（首次自动下载模型）', srModel: 'realesrgan-fast' },
+  { id: 'sharp-standard', label: '标准增强（插值）', desc: '通用清晰放大，保留细节，适合大多数照片', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'lanczos3', sharpen: 0.6, blur: 0 },
+  { id: 'sharp-anime', label: '二次元增强（插值）', desc: '保边去糊，线条更利落，适合插画/写真', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'lanczos3', sharpen: 1.0, blur: 0 },
+  { id: 'sharp-soft', label: '柔和增强（插值）', desc: '照片风，抑制噪点与锯齿，过渡更平滑', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'cubic', sharpen: 0.2, blur: 0.5 },
+  { id: 'sharp-detail', label: '细节强化（插值）', desc: '锐度更强，观感更锐利（可能略显生硬）', engine: 'resample', engineLabel: '插值放大（非 AI 超分）', kernel: 'lanczos3', sharpen: 1.4, blur: 0 },
 ];
 
 /**
@@ -146,7 +154,27 @@ export async function resyncImageMeta(id) {
   return true;
 }
 
+/**
+ * 「自动」入口：先分析图片类型，再委托给具体算法。
+ * 分析只看缩略图像素统计（几毫秒），不会为了判断类型再读一遍大图。
+ */
 async function enhanceImageInner(id, modelId, opts = {}) {
+  if (modelId !== 'auto') return enhanceImageCore(id, modelId, opts);
+  const row = getImage(id);
+  if (!row || !row.abs_path) throw new Error('图片不存在');
+  if (!fs.existsSync(row.abs_path)) throw new Error('本地文件不存在（可能已被移动或删除）');
+  const profile = await analyzeImageProfile(row.abs_path);
+  const plan = resolveAutoPlan(profile);
+  const result = await enhanceImageCore(id, plan.model, {
+    ...opts,
+    detail: plan.detail,
+    denoise: plan.denoise,
+    brighten: plan.brighten,
+  });
+  return { ...result, auto: plan };
+}
+
+async function enhanceImageCore(id, modelId, opts = {}) {
   // 磁盘文件可能被手动替换过：先与库记录同步，否则会用旧尺寸误判「已达标」
   await resyncImageMeta(id);
   const row = getImage(id);
@@ -158,6 +186,12 @@ async function enhanceImageInner(id, modelId, opts = {}) {
     opts.standard || settings.enhance?.standard || '1080p',
     settings.enhance || {}
   );
+
+  // 内置 AI 超分（默认）：Real-ESRGAN / ONNX，真正重建细节
+  const builtin = ENHANCE_MODELS.find((m) => m.id === modelId);
+  if (builtin?.engine === 'onnx-sr') {
+    return enhanceImageOnnxSr(id, row, target, builtin, opts.onProgress, opts);
+  }
 
   // 真·AI 超分走独立分支：内置 Real-ESRGAN / 社区 ESRGAN 模型 / Real-CUGAN / Transformer（Swin2SR）
   const isAiUpscale =
@@ -175,7 +209,9 @@ async function enhanceImageInner(id, modelId, opts = {}) {
   const curW = meta.width || row.width;
   const curH = meta.height || row.height;
 
-  const model = ENHANCE_MODELS.find((m) => m.id === modelId) || ENHANCE_MODELS[0];
+  const model =
+    ENHANCE_MODELS.find((m) => m.id === modelId && m.engine === 'resample') ||
+    ENHANCE_MODELS.find((m) => m.engine === 'resample');
   // 放大到「刚好达到目标分辨率」所需的倍数。倍率完全由用户设定，不再被
   // 倍率上限或像素上限截断——只守内存保护线（超了带数字报错）
   const needed = Math.max(target.width / (curW || 1), target.height / (curH || 1));
@@ -185,15 +221,154 @@ async function enhanceImageInner(id, modelId, opts = {}) {
   const newH = Math.round(curH * needed);
   assertTargetFeasible(newW, newH);
   const kernel = /** @type {keyof import('sharp').KernelEnum} */ (String(model.kernel || 'lanczos3'));
-  let pipeline = sharp(row.abs_path, { failOn: 'none' }).resize(newW, newH, { kernel });
-  if (model.sharpen) pipeline = pipeline.sharpen({ sigma: model.sharpen, m1: 0.5, m2: 0.2 });
-  if (model.blur) pipeline = pipeline.blur(model.blur);
-  if (format === 'png') pipeline = pipeline.png();
-  else if (format === 'webp') pipeline = pipeline.webp({ quality: 92 });
-  else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
-
-  const { data, info } = await pipeline.toBuffer({ resolveWithObject: true });
+  /**
+   * 高画质（4K/8K）分多轮小倍率渐进放大：单轮 lanczos 一次拉 4 倍会把边缘糊成一片，
+   * 每轮只放 1.4~2 倍、锐化只在最后一轮做，既保留结构又不会累积光晕。
+   */
+  const highQuality = isHighQualityTarget(target.width, target.height);
+  const stages = planUpscaleStages({
+    curW,
+    curH,
+    targetW: target.width,
+    targetH: target.height,
+    maxPerPass: 2,
+    minRounds: highQuality && needed > 1.2 ? 2 : 1,
+    guardPixels: MEMORY_GUARD_PIXELS,
+  });
+  /** @type {string|Buffer} */
+  let source = row.abs_path;
+  /** @type {Buffer<ArrayBufferLike>} */
+  let data = Buffer.alloc(0);
+  /** @type {any} */
+  let info = null;
+  if (!stages.length) {
+    // 理论上 needed>1.001 就会产出阶段；这里只是防御（例如尺寸异常）
+    stages.push({ width: newW, height: newH, scale: needed });
+  }
+  for (let i = 0; i < stages.length; i += 1) {
+    const s = stages[i];
+    const last = i === stages.length - 1;
+    let pipeline = sharp(source, { failOn: 'none' }).resize(s.width, s.height, { kernel });
+    if (last) {
+      // 锐化只做最后一轮：中间轮锐化会被下一轮重采样放大成光晕
+      if (model.sharpen) pipeline = pipeline.sharpen({ sigma: model.sharpen, m1: 0.5, m2: 0.2 });
+      if (model.blur) pipeline = pipeline.blur(model.blur);
+      if (format === 'png') pipeline = pipeline.png();
+      else if (format === 'webp') pipeline = pipeline.webp({ quality: 92 });
+      else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
+    } else {
+      // 中间产物用无损 PNG，避免一轮 JPEG 压缩把下一轮的素材先弄脏
+      pipeline = pipeline.png();
+    }
+    const out = await pipeline.toBuffer({ resolveWithObject: true });
+    data = out.data;
+    info = out.info;
+    source = data; // 下一轮直接吃上一轮的像素
+    if (typeof opts.onProgress === 'function') {
+      opts.onProgress(Math.min(0.95, ((i + 1) / stages.length) * 0.9), { indeterminate: false });
+    }
+  }
   return await writeEnhancedBuffer(id, row, data, info);
+}
+
+/**
+ * 内置 AI 超分（Real-ESRGAN / ONNX）。
+ *
+ * 与 sharp 插值路径的本质区别：每一轮都跑真正的超分网络重建纹理与边缘，
+ * 而不是把像素拉大再 unsharp。高画质目标按整数倍分轮（2×/4×），
+ * 最后用 lanczos3 精确贴合目标尺寸；锐化 / 局部对比由 runSrOnnx 在最后一轮做。
+ */
+async function enhanceImageOnnxSr(id, row, target, model, onProgress, tuning = {}) {
+  const meta = await sharp(row.abs_path, { failOn: 'none' }).metadata();
+  const format = meta.format || 'jpeg';
+  const curW = meta.width || row.width;
+  const curH = meta.height || row.height;
+  const needed = Math.max(target.width / (curW || 1), target.height / (curH || 1));
+  if (needed <= 1.001) return unchangedResult(row);
+  assertTargetFeasible(Math.round(curW * needed), Math.round(curH * needed));
+
+  const highQuality = isHighQualityTarget(target.width, target.height);
+  const planned = planUpscaleStages({
+    curW,
+    curH,
+    targetW: target.width,
+    targetH: target.height,
+    maxPerPass: 4,
+    maxRounds: MAX_AI_ROUNDS,
+    minRounds: highQuality && needed > 1.2 ? 2 : 1,
+    integerScale: true,
+    guardPixels: MEMORY_GUARD_PIXELS,
+  });
+  // ONNX 模型固定 4× 输出，2× 用盒式降采样；3× 向上取到 4× 再由最终贴合收敛。
+  const stages = planned.map((s) => ({ ...s, scale: s.scale >= 3 ? 4 : 2 }));
+
+  const tmps = [];
+  try {
+    // 自动模式的前处理：暗光先提亮、噪点图先抑噪，再交给超分网络。
+    // 直接让网络吃噪点，会把噪点当纹理一起放大。
+    let source = row.abs_path;
+    const pre = [];
+    if (tuning.brighten && Math.abs(Number(tuning.brighten) - 1) > 0.01) {
+      const out = `${row.abs_path}.onnxsr-pre.png`;
+      await sharp(row.abs_path, { failOn: 'none' })
+        .modulate({ brightness: Number(tuning.brighten) })
+        .png()
+        .toFile(out);
+      pre.push(out);
+      source = out;
+    }
+    if (tuning.denoise) {
+      const out = `${row.abs_path}.onnxsr-denoise.png`;
+      await sharp(source, { failOn: 'none' }).median(1).png().toFile(out);
+      pre.push(out);
+      source = out;
+    }
+    tmps.push(...pre);
+    let inputPath = source;
+    let stageW = curW;
+    let stageH = curH;
+    for (let i = 0; i < stages.length; i += 1) {
+      const s = stages[i];
+      const tmp = `${row.abs_path}.onnxsr-r${i}.png`;
+      const last = i === stages.length - 1;
+      await runSrOnnx({
+        modelId: model.srModel,
+        inputPath,
+        outputPath: tmp,
+        scale: /** @type {2|4} */ (s.scale),
+        finish: last,
+        detail: Number(tuning.detail) || 1,
+        onProgress: (p, extra) =>
+          typeof onProgress === 'function' ? onProgress(Math.min(0.99, (i + p) / stages.length), extra) : undefined,
+      });
+      tmps.push(tmp);
+      const m = await sharp(tmp, { failOn: 'none' }).metadata();
+      inputPath = tmp;
+      stageW = m.width || stageW * s.scale;
+      stageH = m.height || stageH * s.scale;
+    }
+
+    const f = Math.max(target.width / stageW, target.height / stageH);
+    let pipeline = sharp(inputPath, { failOn: 'none' });
+    if (Math.abs(f - 1) > 0.01) {
+      pipeline = pipeline.resize(Math.max(1, Math.round(stageW * f)), Math.max(1, Math.round(stageH * f)), {
+        kernel: 'lanczos3',
+      });
+    }
+    if (format === 'png') pipeline = pipeline.png();
+    else if (format === 'webp') pipeline = pipeline.webp({ quality: 92 });
+    else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
+    const { data, info } = await pipeline.toBuffer({ resolveWithObject: true });
+    return await writeEnhancedBuffer(id, row, data, info);
+  } finally {
+    for (const t of tmps) {
+      try {
+        await removeFileRetry(t);
+      } catch (err) {
+        console.warn('[enhance] 清理临时文件失败：', err?.message || err);
+      }
+    }
+  }
 }
 
 /**

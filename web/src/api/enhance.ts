@@ -66,7 +66,14 @@ export const enhanceAPI = {
     request<{ ok: boolean; gpu: string | null; error: string }>('/api/ai/upscale/selftest', { method: 'POST' }),
   enhanceImage: (id: number, model: string, standard?: string) =>
     // noop=true 表示已达标、文件没被改动，前端不能再报「已增强至 W×H」
-    request<{ ok: boolean; noop?: boolean; message?: string; item: ImageItem }>('/api/enhance/' + id, {
+    request<{
+      ok: boolean;
+      noop?: boolean;
+      message?: string;
+      item: ImageItem;
+      /** model=auto 时服务端识别出的图片类型与最终选用的算法 */
+      auto?: { model: string; kind: string; label: string; confidence: number; reason: string };
+    }>('/api/enhance/' + id, {
       method: 'POST',
       body: JSON.stringify({ model, standard }),
     }),

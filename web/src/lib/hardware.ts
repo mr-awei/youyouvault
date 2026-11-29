@@ -50,6 +50,8 @@ export function hardwareFeatureForModel(modelId: string): string {
   const id = String(modelId || '');
   if (!id) return '';
   if (id.startsWith('onnx:')) return 'upscale-onnx';
+  // 内置 34MB 的 Real-ESRGAN 在弱机上很慢，走同一道硬件关口；5MB 快速档不拦
+  if (id === 'onnxsr-realesrgan') return 'upscale-onnx';
   if (id.startsWith('ai-') || id.startsWith('esrgan:') || id.startsWith('cugan:')) return 'upscale-vulkan';
   return '';
 }

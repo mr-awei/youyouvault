@@ -115,7 +115,7 @@ export const DEFAULT_SETTINGS = {
     standard: '1080p', // 目标标准（低于该分辨率的图片视为待增强）：480p|720p|1080p|2k|4k|custom
     customWidth: 1920, // standard='custom' 时生效
     customHeight: 1080,
-    model: 'sharp-standard', // 默认增强模型（见 server/enhance.js 内置模型）
+    model: 'auto', // 默认增强模型：先识别图片类型，再自动选 AI 超分或插值算法
     remoteServices: [], // 用户配置的线上免费增强服务（可选，软件负责上传/下载/覆盖原文件）
   },
   // 非破坏性编辑：开着时裁切/旋转/调色只记操作链，原图保持字节不变，

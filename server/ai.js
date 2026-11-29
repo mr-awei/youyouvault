@@ -232,6 +232,7 @@ export async function chat(messages, options = {}) {
       model: options.model || a.model,
       messages,
       temperature: options.temperature ?? 0.3,
+      ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
       ...(options.json ? { response_format: { type: 'json_object' } } : {}),
     },
     options.timeout || 60000
@@ -297,24 +298,46 @@ export async function testConnection() {
 }
 
 /** 把图片压缩后转 base64 data url（控制 token 消耗） */
-async function toDataUrl(imagePath, maxSize = 768) {
+async function toDataUrl(imagePath, maxSize = 1024) {
   const buf = await sharp(imagePath, { failOn: 'none' })
     .rotate()
     .resize({ width: maxSize, height: maxSize, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality: 78 })
+    .jpeg({ quality: 84 })
     .toBuffer();
   return `data:image/jpeg;base64,${buf.toString('base64')}`;
 }
 
+/**
+ * 打标提示词按「图库编目员」来写：
+ * - 先给具体主体，再补场景/动作/颜色/材质/风格/用途，避免只产出「人物、风景」这类空标签；
+ * - 明确禁止「图片/照片/素材」这种对检索毫无帮助的词；
+ * - 保留身份约束：已有标签里的人名/主题必须沿用，不能编造。
+ * 以前只要 3-5 个 8 字以内的标签，模型自然只给大类，所以看起来「很垃圾」。
+ */
 const VISION_SCHEMA = `输出严格 JSON（不要输出其他内容）：
 {
-  "subject": "画面主体（动物/风景/建筑/静物/其他）",
-  "scene": "场景简述（演出/写真/活动/街拍/日常/风景/其他）",
-  "description": "60 字以内的客观描述",
-  "tags": ["3-5 个简短中文标签，客观描述主体/场景/色调，每个不超过 8 个字，不要人名、不要带逗号"],
+  "subject": "具体主体，如：穿白色礼服的女性 / 蓝色不锈钢保温杯 / 橘猫",
+  "scene": "具体场景，如：舞台演出 / 咖啡馆桌面 / 城市夜景街道",
+  "description": "80 字以内的客观描述：主体、动作、场景、光线与色调",
+  "tags": ["10-16 个中文标签，按「主体 → 场景 → 动作/状态 → 颜色 → 材质 → 风格 → 用途」的顺序；必须是具体名词或短语（2-8 字），例如：保温杯、不锈钢、白色、产品图、咖啡馆、侧光、浅景深；禁止出现：图片、照片、素材、画面、内容、摄影、其他；不要 # 号、不要标点、不要人名（已有标签给出的除外）"],
+  "text": "画面中清晰可读的文字（没有就留空字符串）",
   "issues": ["作为素材可能让人不满意的点，如：模糊、噪点多、分辨率低、有水印或平台 Logo、构图歪、截取不全、色调暗沉、主体不符预期、重复画面"],
   "quality": 0-100 的整数综合画质分
 }`;
+
+const GENERIC_TAGS = new Set([
+  '图片',
+  '照片',
+  '图像',
+  '素材',
+  '画面',
+  '内容',
+  '摄影',
+  '其他',
+  'image',
+  'photo',
+  'picture',
+]);
 
 /**
  * AI 产出的标签要收口：模型可能给出一长串、带分隔符或重复的词，
@@ -327,15 +350,19 @@ function normalizeAiTags(raw) {
   const out = [];
   for (const v of raw) {
     const t = String(v ?? '')
-      .replace(/[,，;；/|]/g, ' ')
+      .replace(/[#＃]/g, '')
+      .replace(/[,，;；/|、]/g, ' ')
+      .replace(/["'“”‘’]/g, '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 12)
       .trim();
-    if (!t || seen.has(t.toLowerCase())) continue;
-    seen.add(t.toLowerCase());
+    if (!t || t.length < 2) continue;
+    const key = t.toLowerCase();
+    if (GENERIC_TAGS.has(key) || seen.has(key)) continue;
+    seen.add(key);
     out.push(t);
-    if (out.length >= 5) break;
+    if (out.length >= 14) break;
   }
   return out;
 }
@@ -369,8 +396,9 @@ export async function visionJson(imageId, instruction, schemaHint, options = {})
   assertReady();
   const row = db.prepare('SELECT * FROM images WHERE id = ?').get(imageId);
   if (!row) throw new Error('图片不存在');
-  const file = row.thumb && fs.existsSync(row.thumb) ? row.thumb : row.abs_path;
-  if (!fs.existsSync(file)) throw new Error('图片文件不存在');
+  // 打标要看细节：缩略图往往只有 320px，放大到 1024 只会更糊；优先用原图
+  const file = row.abs_path && fs.existsSync(row.abs_path) ? row.abs_path : row.thumb;
+  if (!file || !fs.existsSync(file)) throw new Error('图片文件不存在');
   const a = aiConfig();
   const model = options.model || a.visionModel || a.model;
   const dataUrl = await toDataUrl(file);
@@ -379,7 +407,7 @@ export async function visionJson(imageId, instruction, schemaHint, options = {})
     [
       { role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: dataUrl } }] },
     ],
-    { model, timeout: options.timeout || 60000 }
+    { model, timeout: options.timeout || 60000, maxTokens: 900 }
   );
 }
 
@@ -388,8 +416,8 @@ export async function analyzeImage(imageId) {
   assertReady();
   const row = db.prepare('SELECT * FROM images WHERE id = ?').get(imageId);
   if (!row) throw new Error('图片不存在');
-  const file = row.thumb && fs.existsSync(row.thumb) ? row.thumb : row.abs_path;
-  if (!fs.existsSync(file)) throw new Error('图片文件不存在');
+  const file = row.abs_path && fs.existsSync(row.abs_path) ? row.abs_path : row.thumb;
+  if (!file || !fs.existsSync(file)) throw new Error('图片文件不存在');
   const a = aiConfig();
   const model = a.visionModel || a.model;
   const dataUrl = await toDataUrl(file);
@@ -411,10 +439,20 @@ export async function analyzeImage(imageId) {
     { model, timeout: 90000 }
   );
 
-  const description = [result.subject, result.scene, result.description].filter(Boolean).join(' · ');
+  const ocrText = String(result.text || '').trim().slice(0, 60);
+  const description = [
+    result.subject,
+    result.scene,
+    result.description,
+    ocrText ? `文字：${ocrText}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const issues = Array.isArray(result.issues) ? result.issues : [];
   const quality = Number(result.quality) || 0;
   const aiTags = normalizeAiTags(result.tags);
+  // 有可读文字时补一个「含文字」，搜索/筛选能直接用；文字内容本身放描述，避免把整句当标签
+  if (ocrText && !aiTags.includes('含文字')) aiTags.push('含文字');
 
   // 「AI 看图打标」要真的写标签：以前只落 ai_desc 描述，界面叫打标却拿不到任何标签。
   // 追加合并、不覆盖用户已有标签；images.tags 的触发器会自动同步 item_tags 倒排表。

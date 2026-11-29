@@ -158,7 +158,7 @@ let upscaleChecking = false;
     '/api/enhance/job/start',
     asyncRoute(async (req, res) => {
       const ids = (req.body?.ids || []).map(Number).filter(Boolean);
-      const model = String(req.body?.model || getSettings().enhance?.model || 'sharp-standard');
+      const model = String(req.body?.model || getSettings().enhance?.model || 'auto');
       const standard = req.body?.standard;
       res.json({ ok: true, ...enhanceJob.startJob(ids, model, standard) });
     })
@@ -179,7 +179,7 @@ let upscaleChecking = false;
           if (!svc) return res.status(400).json({ error: '指定的线上服务不存在' });
           item = await lib.enhanceImageRemote(id, svc);
         } else {
-          item = await lib.enhanceImage(id, model || settings.model || 'sharp-standard', {
+          item = await lib.enhanceImage(id, model || settings.model || 'auto', {
             standard: req.body?.standard,
           });
         }
@@ -197,7 +197,7 @@ let upscaleChecking = false;
     '/api/enhance/batch',
     asyncRoute(async (req, res) => {
       const ids = (req.body.ids || []).map(Number).filter(Boolean);
-      const model = String(req.body?.model || getSettings().enhance?.model || 'sharp-standard');
+      const model = String(req.body?.model || getSettings().enhance?.model || 'auto');
       const standard = req.body?.standard;
       const results = [];
       let success = 0;

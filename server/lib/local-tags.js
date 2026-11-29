@@ -12,6 +12,7 @@
 import * as clip from '../clip.js';
 import { db } from '../db.js';
 import * as lib from '../library.js';
+import { analyzeImageProfile } from './image-profile.js';
 
 /**
  * 标签清单：tag 是落到库里中文名，prompt 是给文本塔的英文短语。
@@ -74,6 +75,59 @@ export const LOCAL_TAGS = [
   { tag: '玩具', prompt: 'a photo of a toy' },
   { tag: '纹理', prompt: 'a close up texture or pattern' },
   { tag: '抽象', prompt: 'an abstract colorful composition' },
+  // —— 扩展：具体物品与场景 ——
+  // CLIP 对「大类」很稳，但用户搜的往往是具体名词（花束、火锅、运动鞋）。
+  // 这些标签补的是检索命中率，阈值仍由 minCos 统一把关。
+  { tag: '花束', prompt: 'a bouquet of flowers' },
+  { tag: '盆栽', prompt: 'a potted plant in a pot' },
+  { tag: '水果', prompt: 'fresh fruit on a table' },
+  { tag: '蔬菜', prompt: 'fresh vegetables' },
+  { tag: '蛋糕', prompt: 'a slice of cake or a birthday cake' },
+  { tag: '面包', prompt: 'bread or bakery products' },
+  { tag: '火锅', prompt: 'a chinese hot pot meal' },
+  { tag: '寿司', prompt: 'sushi on a plate' },
+  { tag: '面条', prompt: 'a bowl of noodles' },
+  { tag: '烧烤', prompt: 'barbecue skewers on a grill' },
+  { tag: '酒', prompt: 'a glass of wine or liquor' },
+  { tag: '茶', prompt: 'a cup of tea' },
+  { tag: '香水', prompt: 'a perfume bottle' },
+  { tag: '口红', prompt: 'a lipstick product' },
+  { tag: '护肤品', prompt: 'skincare bottles and cream jars' },
+  { tag: '手表', prompt: 'a wristwatch' },
+  { tag: '眼镜', prompt: 'a pair of eyeglasses' },
+  { tag: '帽子', prompt: 'a hat or cap' },
+  { tag: '围巾', prompt: 'a scarf' },
+  { tag: '西装', prompt: 'a business suit' },
+  { tag: '连衣裙', prompt: 'a dress' },
+  { tag: '运动鞋', prompt: 'a pair of sneakers' },
+  { tag: '高跟鞋', prompt: 'a pair of high heels' },
+  { tag: '沙发', prompt: 'a sofa in a living room' },
+  { tag: '床', prompt: 'a bed in a bedroom' },
+  { tag: '灯具', prompt: 'a lamp or lighting fixture' },
+  { tag: '厨房', prompt: 'a kitchen interior' },
+  { tag: '餐具', prompt: 'tableware plates and bowls' },
+  { tag: '书架', prompt: 'a bookshelf with books' },
+  { tag: '办公室', prompt: 'an office workspace' },
+  { tag: '教室', prompt: 'a classroom' },
+  { tag: '商场', prompt: 'a shopping mall interior' },
+  { tag: '舞台', prompt: 'a concert stage with lights' },
+  { tag: '婚礼现场', prompt: 'a wedding ceremony decoration' },
+  { tag: '桥梁', prompt: 'a bridge' },
+  { tag: '湖泊', prompt: 'a lake' },
+  { tag: '海滩', prompt: 'a sandy beach by the sea' },
+  { tag: '瀑布', prompt: 'a waterfall' },
+  { tag: '草原', prompt: 'a grassland prairie' },
+  { tag: '沙漠', prompt: 'a desert landscape' },
+  { tag: '城市天际线', prompt: 'a city skyline with tall buildings' },
+  { tag: '地铁', prompt: 'a subway train or station' },
+  { tag: '自行车', prompt: 'a bicycle' },
+  { tag: '摩托车', prompt: 'a motorcycle' },
+  { tag: '宠物', prompt: 'a pet animal at home' },
+  { tag: '书籍', prompt: 'books on a table' },
+  { tag: '吉他', prompt: 'an acoustic guitar' },
+  { tag: '钢琴', prompt: 'a piano' },
+  { tag: '足球', prompt: 'a soccer ball or soccer game' },
+  { tag: '健身', prompt: 'a gym workout' },
 ];
 
 /** 文本向量缓存：60 条短语只编码一次，之后每张图都是一次点积 */
@@ -92,8 +146,20 @@ function dot(a, b) {
   return s;
 }
 
+/** 图片类型 → 标签（photo 不打「照片」，太泛，反而污染标签体系） */
+const KIND_TAGS = {
+  anime: '动漫',
+  screenshot: '截图',
+  document: '文档',
+  graphic: '图形',
+  product: '产品图',
+  lowlight: '夜景',
+  noisy: '高噪点',
+};
+
 /**
  * 猜一张图的标签。
+ * 先用像素统计补上「类型 / 主色 / 画幅」这类零误判标签，再叠加 CLIP 的语义标签。
  * @param {number} imageId
  * @param {{top?:number, minCos?:number}} [opts]
  * @returns {Promise<{tags:string[], scores:{tag:string, cos:number}[]}>}
@@ -110,8 +176,20 @@ export async function guessTags(imageId, { top = 3, minCos = 0.24 } = {}) {
   const vecs = await ensureLabelVecs();
   const scores = LOCAL_TAGS.map((l, i) => ({ tag: l.tag, cos: dot(vec, vecs[i]) })).sort((a, b) => b.cos - a.cos);
   // 阈值卡在「至少有把握」的位置：低于阈值宁可不打标，也别往库里塞错的
-  const picked = scores.filter((s) => s.cos >= minCos).slice(0, Math.max(1, Math.min(6, top)));
-  return { tags: picked.map((p) => p.tag), scores: scores.slice(0, 5) };
+  const picked = scores.filter((s) => s.cos >= minCos).slice(0, Math.max(1, Math.min(8, top)));
+
+  // 统计标签不依赖 CLIP，准确率接近 100%，放在前面让搜索先命中
+  const derived = [];
+  try {
+    const p = await analyzeImageProfile(row.abs_path);
+    if (KIND_TAGS[p.kind]) derived.push(KIND_TAGS[p.kind]);
+    if (p.dominantColor && p.dominantColor !== '低饱和') derived.push(p.dominantColor);
+    if (p.orientation !== '方图') derived.push(p.orientation);
+  } catch {
+    /* 文件读不了就只保留 CLIP 的结果 */
+  }
+  const tags = [...new Set([...derived, ...picked.map((p) => p.tag)])].slice(0, Math.max(3, top + 2));
+  return { tags, scores: scores.slice(0, 5) };
 }
 
 /**

@@ -698,8 +698,8 @@ export interface EnhanceModel {
   id: string;
   label: string;
   desc: string;
-  /** resample = 插值放大（不合成细节）；ai = 模型超分 */
-  engine?: 'resample' | 'ai';
+  /** resample = 插值放大（不合成细节）；onnx-sr = 内置 AI 超分；auto = 先识别图片类型再选算法；ai = 外部运行库超分 */
+  engine?: 'resample' | 'onnx-sr' | 'auto' | 'ai';
   engineLabel?: string;
 }
 

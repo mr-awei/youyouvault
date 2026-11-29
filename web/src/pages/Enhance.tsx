@@ -38,6 +38,10 @@ export default function Enhance({ onToast, onLibraryChanged }: Props) {
   const [job, setJob] = useState<EnhanceJobStatus | null>(null);
 
   const isAi = model.startsWith('ai-');
+  // 内置的 ONNX Real-ESRGAN：和 Vulkan 运行库无关，首次使用自动下载模型
+  const builtinModel = models.builtin.find((m) => m.id === model);
+  const isOnnxSr = builtinModel?.engine === 'onnx-sr';
+  const isAuto = builtinModel?.engine === 'auto';
 
   // 用序号防止「晚到的旧响应」覆盖新列表（增强后列表变化很快，必须只认最新一次请求）
   const candReqRef = useRef(0);
@@ -61,13 +65,24 @@ export default function Enhance({ onToast, onLibraryChanged }: Props) {
     setStandards(std.standards);
     setConfig(std.config);
     setModels(md);
-    // 默认优先用 AI 超分模型：内置模型只是插值放大（像素变多但不产生新细节），
-    // AI 才会真正合成细节。已装社区模型时优先 NMKD-Siax 200k（真人照片画质最佳）
+    // 默认走「自动」：先识别照片/动漫/截图/文档/产品图/暗光/噪点，再选最优算法。
+    // 装了 Vulkan 运行库且已下社区模型时仍优先社区模型（人像/二次元更专精）。
+    // 老配置里的 sharp-standard / onnxsr-fast 视为历史默认值，升级后回到自动。
     const aiUsable = md.ai.filter((m: { available?: boolean }) => m.available);
     const preferred =
       aiUsable.find((m: { id: string }) => m.id === 'esrgan:4x_NMKD-Siax_200k') || aiUsable[0];
+    const autoPick = md.builtin.find((m: { id: string }) => m.id === 'auto');
+    const legacyDefault =
+      !std.config.model || std.config.model === 'sharp-standard' || std.config.model === 'onnxsr-fast';
     setModel(
-      (m) => m || (md.aiInstalled ? preferred?.id || md.ai[0]?.id : '') || std.config.model || md.builtin[0]?.id || ''
+      (m) =>
+        m ||
+        (md.aiInstalled ? preferred?.id || md.ai[0]?.id : '') ||
+        (legacyDefault ? autoPick?.id : '') ||
+        std.config.model ||
+        autoPick?.id ||
+        md.builtin[0]?.id ||
+        ''
     );
     if (ai) setAiStatus(ai);
     if (jb) setJob(jb);
@@ -129,7 +144,7 @@ export default function Enhance({ onToast, onLibraryChanged }: Props) {
     if (!(await ensureHardware(hardwareFeatureForModel(model)))) return;
     setProcessing((p) => new Set(p).add(id));
     try {
-      const { item, noop } = await api.enhanceImage(id, model, candidates.standard);
+      const { item, noop, auto } = await api.enhanceImage(id, model, candidates.standard);
       if (noop) {
         // 库记录与磁盘不同步时会出现「列表里有、实际已达标」：底层什么都没做，
         // 不能报「已增强至 W×H」，重新拉一次列表让服务端按真实尺寸重新判定
@@ -143,7 +158,11 @@ export default function Enhance({ onToast, onLibraryChanged }: Props) {
         refresh();
         return;
       }
-      onToast(i18n.t('kcfc980d6', { p0: item.width, p1: item.height }));
+      onToast(
+        auto
+          ? i18n.t('k7e5c1a94', { p0: item.width, p1: item.height, p2: auto.label })
+          : i18n.t('kcfc980d6', { p0: item.width, p1: item.height })
+      );
       // 立即从本页列表移除（该图已达标），不等网络往返，界面马上可见变化
       candReqRef.current += 1; // 作废所有在途请求，避免旧列表把它又加回来
       setCandidates((prev) => ({
@@ -199,8 +218,7 @@ export default function Enhance({ onToast, onLibraryChanged }: Props) {
   };
 
   const standardLabel = standards.find((s) => s.key === candidates.standard)?.label || candidates.standard;
-  // 内置四档只是插值 + 锐化，必须自己把话说清楚：像素变多但在「细节」上没有增益
-  const builtinModel = models.builtin.find((m) => m.id === model);
+  // 内置档位现在既有 AI 细节重建，也有纯插值回退：只对后者说明「不产生新细节」
   const modelDesc =
     builtinModel?.desc ||
     models.ai.find((m) => m.id === model)?.desc ||
@@ -225,7 +243,12 @@ export default function Enhance({ onToast, onLibraryChanged }: Props) {
             <optgroup label={i18n.t('kef42ed9d')}>
               {models.builtin.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.label}（插值）
+                  {m.label}
+                  {m.engine === 'auto'
+                    ? ''
+                    : m.engine === 'onnx-sr'
+                      ? i18n.t('k7e5c1a90')
+                      : i18n.t('k7e5c1a91')}
                 </option>
               ))}
             </optgroup>
@@ -361,7 +384,7 @@ export default function Enhance({ onToast, onLibraryChanged }: Props) {
           <div className="hint">
             {builtinModel ? `${builtinModel.engineLabel || i18n.t('kc042c84f')} · ${modelDesc}` : modelDesc}
           </div>
-          {builtinModel && (
+          {builtinModel?.engine === 'resample' && (
             <div className="hint" style={{ marginTop: 2, color: 'var(--warn)' }}>
               {i18n.t('k80007f67')}
             </div>
@@ -376,7 +399,11 @@ export default function Enhance({ onToast, onLibraryChanged }: Props) {
         <div className="hint" style={{ maxWidth: 320 }}>
           {models.aiInstalled
             ? i18n.t('kb098d6f5')
-            : i18n.t('kd0297a3f')}
+            : isAuto
+              ? i18n.t('k7e5c1a96')
+              : isOnnxSr
+                ? i18n.t('k7e5c1a92')
+                : i18n.t('kd0297a3f')}
         </div>
       </div>
 

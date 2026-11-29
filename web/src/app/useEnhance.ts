@@ -24,7 +24,11 @@ export function useEnhance({ patchItem, refreshStats, showToast }: Options) {
   useEffect(() => {
     api
       .enhanceStandards()
-      .then((s) => setEnhanceModel(s.config?.model || 'sharp-standard'))
+      // sharp-standard / onnxsr-fast 是旧版默认值，视为「没主动选过」：升级后直接用自动识别
+      .then((s) => {
+        const m = s.config?.model;
+        setEnhanceModel(!m || m === 'sharp-standard' || m === 'onnxsr-fast' ? 'auto' : m);
+      })
       .catch(quiet);
   }, []);
 
@@ -32,10 +36,10 @@ export function useEnhance({ patchItem, refreshStats, showToast }: Options) {
   const enhanceOne = useCallback(
     async (item: ImageItem) => {
       // 默认模型可能被设成 AI 档：开跑前过一遍硬件门槛，不够就先把原因摊开
-      if (!(await ensureHardware(hardwareFeatureForModel(enhanceModel || 'sharp-standard')))) return;
+      if (!(await ensureHardware(hardwareFeatureForModel(enhanceModel || 'auto')))) return;
       setEnhancingId(item.id);
       try {
-        const { item: updated, noop } = await api.enhanceImage(item.id, enhanceModel || 'sharp-standard');
+        const { item: updated, noop } = await api.enhanceImage(item.id, enhanceModel || 'auto');
         patchItem(updated);
         // 已达标时服务端不会改动文件（noop），不能谎报「已增强至 W×H」
         showToast(

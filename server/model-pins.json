@@ -3,7 +3,9 @@
   "_source": "models：CLIP 两条取自官方仓库 Xenova/clip-vit-base-patch32 的 q8 ONNX 权重（transformers.js 下载到本机缓存后按字节固化）。zips：两个 release 官方都不提供 digest，于 2026-11-09 从上面记录的官方 release URL 直接下载、校验包内目录结构（Real-ESRGAN 含 models/*.param|bin，Real-CUGAN 含 models-pro/models-nose）后固化，替换渠道镜像不会改这份清单。发布前请用官方源重新下载比对，再执行 npm run pin-models 更新。清单在打包后不可修改，加载/安装前都会核对，权重被替换会直接报错。",
   "models": {
     "Xenova/clip-vit-base-patch32/onnx/vision_model_quantized.onnx": "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299",
-    "Xenova/clip-vit-base-patch32/onnx/text_model_quantized.onnx": "73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a"
+    "Xenova/clip-vit-base-patch32/onnx/text_model_quantized.onnx": "73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a",
+    "openpixels-app/browser-models/realesrgan_x4plus_w16.onnx": "29fbb9bc95708f9f63966804a389be77fe060dbdda882402bd1592a10908d364",
+    "openpixels-app/browser-models/realesr_general_x4v3.onnx": "0e121299bf9b23a764d3f9e2120d0d0727d5ac5032e03a46cb78d28bcc7c6872"
   },
   "zips": {
     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip": "abc02804e17982a3be33675e4d471e91ea374e65b70167abc09e31acb412802d",

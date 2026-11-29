@@ -1,7 +1,7 @@
 {
   "name": "tuku-gallery",
   "productName": "youyoutuku",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
   "description": "通用本地图片管理工具 — pHash 去重 / 暗色图片库",
   "author": {
@@ -70,6 +70,7 @@
     "jszip": "^3.10.2",
     "libheif-js": "^1.23.5",
     "lru-cache": "^11.2.2",
+    "onnxruntime-node": "1.21.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-i18next": "^18.0.2",
