@@ -1329,6 +1329,10 @@ function Gallery(props: Props) {
               title: x.title,
               meta: `${x.width} × ${x.height}`,
             }))}
+          // 选中项落在不同文件夹时，调色台会按文件夹分组、各自一套预设（互不串色）
+          folderOf={Object.fromEntries(
+            items.filter((x) => selected.has(x.id)).map((x) => [x.id, x.path || ''])
+          )}
           onClose={() => setBulkEdit(null)}
           onToast={props.onToast}
           onDone={props.onRefresh}

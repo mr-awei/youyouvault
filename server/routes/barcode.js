@@ -16,6 +16,7 @@ import { assertWritableDir } from '../lib/safe-path.js';
 import { decodeHeifFile, heifSharp } from '../lib/heif.js';
 import { naturalCompare, naturalSort, safeCodeName, scanDir, ScanCancelledError } from '../lib/barcode-split.js';
 import { suggestDateFolder } from '../lib/barcode-naming.js';
+import { applyAdjust, applyRaw, buildLuts, encode, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
 
 const RASTER = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif']);
 /** sharp 自带 libheif 只有 AV1 解码，HEVC（iPhone 的 HEIC）必须走 WASM */
@@ -101,6 +102,39 @@ async function replaceImage(tmp, abs) {
 /** 用户输入类错误：按 400 返回，别当成服务端 500 刷错误日志 */
 function userError(message) {
   return Object.assign(new Error(message), { status: 400 });
+}
+
+/**
+ * 按「a/b/c」多级路径建虚拟文件夹（已存在就复用），返回末级 id。
+ * 已选文件夹支持多级嵌套后，日期下一级可能是好几层（10月/20261009），
+ * 图库层级要跟着磁盘层级走，不能拍平到一个夹里。
+ */
+function ensureFolderPath(parentId, relPath) {
+  let pid = parentId;
+  for (const seg of String(relPath || '').split(/[\\/]+/).filter(Boolean)) {
+    pid = ensureFolderUnderParent(pid, safeCodeName(seg) || seg);
+  }
+  return pid;
+}
+
+/**
+ * 并发限流：入库/检查都是「读文件 → sharp/mozjpeg 编码 → 写库」，
+ * 单张串行时 IO 与编码互不重叠，几千张能跑十几分钟。
+ * 控制在 4~6 路：再多也只是让 CPU 更抖，macOS 上还容易把风扇拉满。
+ */
+async function mapLimit(items, limit, fn) {
+  const list = Array.isArray(items) ? items : [];
+  let next = 0;
+  const workers = Math.min(Math.max(1, limit), list.length || 1);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      for (;;) {
+        const i = next++;
+        if (i >= list.length) return;
+        await fn(list[i], i);
+      }
+    })
+  );
 }
 
 /** 源目录只读校验：必须绝对路径且真实存在 */
@@ -227,21 +261,81 @@ async function collectNamingSamples(root) {
   return out;
 }
 
-/** 列出目录下的一级子文件夹及图片数（直接选择「已整理好的日期文件夹」生成报表用） */
-async function listSubfolders(dir) {
-  const entries = await fsp.readdir(dir, { withFileTypes: true });
-  const dirs = entries.filter((e) => e.isDirectory() && !e.name.startsWith('.'));
-  const out = [];
-  for (const e of dirs) {
-    let files = 0;
+/** 产品文件夹里不该继续拆开的目录：系统目录与 Eagle 资源目录 */
+const SKIP_SUBDIR_RE = /^(node_modules|@eadir|system volume information|\$recycle\.bin)$/i;
+/**
+ * 编码夹（45661-Y01Y0001-QD08）：哪怕图都放在机位子目录里也算同一个产品。
+ * 后半段必须带字母 —— 否则 2026-10-28 这种日期夹会被误认成编码，整批产品夹都被它挡住。
+ */
+const CODE_DIR_RE = /^\d{4,6}(?:-[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*)+$/;
+
+/** 递归数图片张数（只数不建对象）：产品文件夹里的图可能还按机位分了子目录 */
+async function countImagesDeep(dir) {
+  let n = 0;
+  const walk = async (absDir) => {
+    let entries;
     try {
-      files = (await listImageFilesDeep(path.join(dir, e.name))).length;
+      entries = await fsp.readdir(absDir, { withFileTypes: true });
     } catch {
-      /* 无权限/读失败按 0 张处理 */
+      return;
     }
-    out.push({ name: e.name, files });
-  }
-  out.sort((a, b) => naturalCompare(a.name, b.name));
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      if (e.isDirectory()) {
+        if (!SKIP_SUBDIR_RE.test(e.name)) await walk(path.join(absDir, e.name));
+      } else if (e.isFile() && RASTER.has(path.extname(e.name).toLowerCase())) {
+        n++;
+      }
+    }
+  };
+  await walk(dir);
+  return n;
+}
+
+/**
+ * 递归列「产品文件夹」及图片数。
+ *
+ * 历史素材常常是多级嵌套：2026/10月/20261009/45661-Y01Y0001-QD08/1.jpg。
+ * 以前只读一层，会把「10月」「11月」这种中间层当成 SKU（缺完整编码、无法继续），
+ * 历史文件夹根本没法批量编号/入库。规则：
+ *   - 目录里直接有图片 → 它就是产品文件夹（子目录里的图算同一个产品，编号时会摊平）；
+ *   - 目录名本身就是编码 → 同样按产品文件夹处理；
+ *   - 否则继续往下钻（年 / 月 / 日期这些中间层）。
+ * 返回的 rel 是相对 dir 的路径（用 / 分隔），编号/入库/上传都按它拼绝对路径。
+ */
+async function listSubfolders(dir, { maxDepth = 8 } = {}) {
+  const out = [];
+  const walk = async (absDir, relDir, depth) => {
+    let entries;
+    try {
+      entries = await fsp.readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const subdirs = [];
+    let direct = 0;
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      if (e.isDirectory()) {
+        if (SKIP_SUBDIR_RE.test(e.name) || e.name.toLowerCase().endsWith('.library')) continue;
+        subdirs.push(e);
+      } else if (e.isFile() && RASTER.has(path.extname(e.name).toLowerCase())) {
+        direct++;
+      }
+    }
+    // 根目录自己永远不当作产品文件夹：用户选的是「包含若干产品文件夹」的父目录
+    const base = relDir ? path.basename(relDir) : '';
+    if (relDir && (direct > 0 || CODE_DIR_RE.test(base))) {
+      out.push({ name: base, rel: relDir, files: await countImagesDeep(absDir) });
+      return;
+    }
+    if (depth >= maxDepth) return;
+    for (const e of subdirs) {
+      await walk(path.join(absDir, e.name), relDir ? `${relDir}/${e.name}` : e.name, depth + 1);
+    }
+  };
+  await walk(dir, '', 0);
+  out.sort((a, b) => naturalCompare(a.rel, b.rel));
   return out;
 }
 
@@ -291,6 +385,211 @@ async function cropAndReplace(abs, left, top, width, height, tag) {
   const tmp = path.join(dir, `.crop-${Date.now()}-${tag}${ext}`);
   await sharp(abs, { failOn: 'none' }).rotate().extract({ left, top, width, height }).toFile(tmp);
   await replaceImage(tmp, abs);
+  return path.basename(abs);
+}
+
+/** #rrggbb → sharp 认的颜色；不合法一律当白色 */
+function parseFillColor(input) {
+  const s = String(input || '').trim();
+  return /^#[0-9a-f]{6}$/i.test(s) ? s.toLowerCase() : '#ffffff';
+}
+
+/** 扩图上限：单边 12000px，避免误拖出一个几万像素的画布把内存打爆 */
+const MAX_OUT_SIDE = 12000;
+
+/** 蒙版入参清洗：最多 60 笔、每笔最多 2000 点，坐标压到 [-1,2] 之间 */
+function parseMasks(input) {
+  if (!Array.isArray(input)) return [];
+  const out = [];
+  for (const m of input.slice(0, 60)) {
+    const kind = m?.kind === 'brush' ? 'brush' : 'poly';
+    const pts = Array.isArray(m?.points) ? m.points.slice(0, 2000) : [];
+    const points = [];
+    for (const p of pts) {
+      const px = Number(p?.[0]);
+      const py = Number(p?.[1]);
+      if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+      points.push([Math.min(2, Math.max(-1, px)), Math.min(2, Math.max(-1, py))]);
+    }
+    if (points.length < 2) continue;
+    const width = Number(m?.width);
+    out.push({
+      kind,
+      points,
+      width: Number.isFinite(width) ? Math.min(0.6, Math.max(0.001, width)) : 0.02,
+    });
+  }
+  return out;
+}
+
+/**
+ * 蒙版（画笔/套索）→ 一张盖在成品上的 SVG。
+ * 坐标是「相对原图归一化」的：扩图后主体位置不变，补过的色块才跟着主体走，而不是跟着画布走。
+ */
+function masksToSvg(masks, geo) {
+  const { left, top, W, H, cw, ch, color } = geo;
+  const px = (p) => `${(p[0] * W - left).toFixed(2)},${(p[1] * H - top).toFixed(2)}`;
+  const parts = [];
+  for (const m of masks) {
+    const pts = Array.isArray(m?.points) ? m.points : [];
+    if (pts.length < 2) continue;
+    if (m.kind === 'brush') {
+      // 线宽也按原图宽度归一化，换分辨率后粗细观感一致
+      const sw = Math.max(1, Math.round((Number(m.width) || 0.02) * W));
+      parts.push(
+        `<polyline points="${pts.map(px).join(' ')}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"/>`
+      );
+    } else {
+      parts.push(`<polygon points="${pts.map(px).join(' ')}" fill="${color}"/>`);
+    }
+  }
+  if (!parts.length) return '';
+  // 裁回原图范围：画笔在图片边缘会溢出半个线宽，不能盖到扩出来的补色上（与前端预览一致）
+  const clip = `<clipPath id="m"><rect x="${(-left).toFixed(2)}" y="${(-top).toFixed(2)}" width="${W}" height="${H}"/></clipPath>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${cw}" height="${ch}"><defs>${clip}</defs><g clip-path="url(#m)">${parts.join('')}</g></svg>`;
+}
+
+/**
+ * 构图（裁切 + 扩图 + 补色）一次做完，原地覆盖。
+ *
+ * 与 cropAndReplace 的区别：裁切框允许超出原图（扩图），超出的部分用纯色背景补齐；
+ * 再叠一层蒙版补色（画笔/套索涂掉条码、胶带这类穿帮）。三者是同一个动作——
+ * 用户眼里就是「把主体装进方框里」，不需要先裁再补再扩三步。
+ */
+async function composeAndReplace(abs, rect, color, masks, tag) {
+  const ext = path.extname(abs).toLowerCase();
+  const dir = path.dirname(abs);
+  const isHeic = HEIC_EXT.has(ext);
+
+  // 先统一解码成 raw：扩图要按像素坐标取「原图与画布的交集」，再编码一次即可
+  const base = isHeic ? await heifSharp(abs) : sharp(abs, { failOn: 'none' }).rotate();
+  if (!base) throw new Error('HEIC 解码失败，请先把它转成 jpg');
+  const raw = await base.raw().toBuffer({ resolveWithObject: true });
+  const W = raw.info.width;
+  const H = raw.info.height;
+  const chn = raw.info.channels;
+  if (!W || !H) throw new Error('读不到图片尺寸');
+
+  const left = Math.round(rect.x * W);
+  const top = Math.round(rect.y * H);
+  const cw = Math.max(1, Math.round(rect.w * W));
+  const chh = Math.max(1, Math.round(rect.h * H));
+  if (cw > MAX_OUT_SIDE || chh > MAX_OUT_SIDE) throw new Error('扩图尺寸过大，请缩小范围');
+  // 画布整体挪回可见范围：避免拖动时把整块内容拖到画布外，导出一张纯色图
+  if (left > W || top > H || left + cw < 0 || top + chh < 0) throw new Error('裁切框跑到图片外面了');
+
+  const sx = Math.max(0, left);
+  const sy = Math.max(0, top);
+  const ex = Math.min(W, left + cw);
+  const ey = Math.min(H, top + chh);
+  const sw = ex - sx;
+  const sh = ey - sy;
+
+  const layers = [];
+  if (sw > 0 && sh > 0) {
+    const piece = await sharp(raw.data, { raw: { width: W, height: H, channels: chn } })
+      .extract({ left: sx, top: sy, width: sw, height: sh })
+      .png()
+      .toBuffer();
+    layers.push({ input: piece, left: sx - left, top: sy - top });
+  }
+  const svg = masks.length ? masksToSvg(masks, { left, top, W, H, cw, ch: chh, color }) : '';
+  if (svg) layers.push({ input: Buffer.from(svg), left: 0, top: 0 });
+  if (!layers.length) throw new Error('裁切框完全在图片外');
+
+  const composed = await sharp({
+    create: { width: cw, height: chh, channels: 3, background: color },
+  })
+    .composite(layers)
+    .png()
+    .toBuffer();
+
+  const outExt = isHeic ? '.jpg' : ext;
+  const tmp = path.join(dir, `.crop-${Date.now()}-${tag}${outExt}`);
+  const pipeline = sharp(composed);
+  try {
+    if (outExt === '.png') await pipeline.png({ compressionLevel: 9 }).toFile(tmp);
+    else if (outExt === '.webp') await pipeline.webp({ quality: 95 }).toFile(tmp);
+    else if (outExt === '.avif') await pipeline.avif({ quality: 60 }).toFile(tmp);
+    else await pipeline.jpeg({ quality: 92, mozjpeg: true }).toFile(tmp);
+    if (isHeic) {
+      const out = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
+      await fsp.rm(abs, { force: true });
+      await fsp.rename(tmp, out);
+      return { file: path.basename(out), width: cw, height: chh };
+    }
+    await replaceImage(tmp, abs);
+    return { file: path.basename(abs), width: cw, height: chh };
+  } catch (err) {
+    await fsp.rm(tmp, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * 白平衡/调色：把磁盘上的单张图按参数重算像素后原地覆盖。
+ *
+ * 条码流程里的图这时还没入库（入库是后面的步骤），所以不能走 adjustImage（它要 imageId）。
+ * 像素算法与库里调色完全同一套（applyRaw + buildLuts），保证「大图预览看到的 = 写回文件的」。
+ * 只改像素、不改尺寸，所以 1:1 检查的结果依然有效。
+ */
+async function adjustAndReplace(abs, params, tag) {
+  const ext = path.extname(abs).toLowerCase();
+  const dir = path.dirname(abs);
+  const p = normalizeAdjust(params);
+  if (isEmptyAdjust(p)) throw new Error('没有可应用的调色参数');
+
+  // HEIC 解码器只读不写，导出统一成 jpg（与裁切一致），并删掉原文件
+  const heic = HEIC_EXT.has(ext);
+  const src = heic ? await heifSharp(abs) : sharp(abs, { failOn: 'none' }).rotate();
+  if (!src) throw new Error('HEIC 解码失败，请先把它转成 jpg');
+  const raw = await src.raw().toBuffer({ resolveWithObject: true });
+  applyRaw(raw.data, raw.info.channels, p, buildLuts(p));
+  const pipeline = applyAdjust(
+    sharp(raw.data, {
+      raw: { width: raw.info.width, height: raw.info.height, channels: raw.info.channels },
+    }),
+    p
+  );
+  // 编码格式必须跟扩展名对得上：HEIC/BMP 写不出来，落成 jpg 并改名；
+  // TIFF 要单独走 sharp.tiff，encode() 只认 png/webp/avif/其它=jpeg
+  const kind = heic || ext === '.bmp'
+    ? 'jpeg'
+    : ext === '.png'
+      ? 'png'
+      : ext === '.webp'
+        ? 'webp'
+        : ext === '.avif'
+          ? 'avif'
+          : ext === '.tif' || ext === '.tiff'
+            ? 'tiff'
+            : 'jpeg';
+  const out =
+    kind === 'tiff'
+      ? await pipeline.tiff({ quality: 95 }).toBuffer({ resolveWithObject: true })
+      : await encode(pipeline, kind);
+  const renameToJpg = heic || ext === '.bmp';
+  if (renameToJpg) {
+    const target = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
+    const tmp = path.join(dir, `.wb-${Date.now()}-${tag}.jpg`);
+    try {
+      await fsp.writeFile(tmp, out.data);
+      await fsp.rm(abs, { force: true });
+      await fsp.rename(tmp, target);
+    } catch (err) {
+      await fsp.rm(tmp, { force: true });
+      throw err;
+    }
+    return path.basename(target);
+  }
+  const tmp = path.join(dir, `.wb-${Date.now()}-${tag}${ext}`);
+  try {
+    await fsp.writeFile(tmp, out.data);
+    await replaceImage(tmp, abs);
+  } catch (err) {
+    await fsp.rm(tmp, { force: true });
+    throw err;
+  }
   return path.basename(abs);
 }
 
@@ -501,7 +800,8 @@ export function register(app, ctx) {
     })
   );
 
-  /* 列出一级子文件夹与图片数：用户选一个「已整理好的日期文件夹」直接生成报表 */
+  /* 递归列出产品文件夹与图片数：用户选一个「已整理好的父文件夹」直接编号/入库/上传/出报表。
+   * 返回值里 name 是末级文件夹名（当 SKU 用），rel 是相对路径（拼磁盘路径用）。 */
   app.get(
     '/api/barcode/subfolders',
     asyncRoute(async (req, res) => {
@@ -590,7 +890,12 @@ export function register(app, ctx) {
           });
           continue;
         }
-        const sub = safeCodeName(g.subfolder);
+        // 分类可能是多级（10月/20261009）：逐段清洗后用 / 连接，保留层级
+        const sub = String(g.subfolder || '')
+          .split(/[\\/]+/)
+          .map(safeCodeName)
+          .filter(Boolean)
+          .join('/');
         // 同编码直接落到同一个文件夹：重复的图按「同名同大小」跳过，不同的图并进来
         const folderName = code;
         const folderBase = sub ? path.join(dateDir, sub) : dateDir;
@@ -645,8 +950,10 @@ export function register(app, ctx) {
         let libraryFolderId = null;
         if (importToLibrary && dateFolderId) {
           try {
-            const subFolderId = sub ? ensureFolderUnderParent(dateFolderId, sub) : dateFolderId;
-            libraryFolderId = ensureFolderUnderParent(subFolderId, folderName);
+            libraryFolderId = ensureFolderPath(
+              dateFolderId,
+              sub ? `${sub}/${folderName}` : folderName
+            );
             const mainSku =
               cleanTag(g.mainSku) || (String(g.code || '').match(/^(\d{4,6})/)?.[1] || '');
             const tags = [
@@ -654,7 +961,8 @@ export function register(app, ctx) {
                 [cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean)
               ),
             ];
-            for (const dest of destFiles) {
+            // 并发 4：建文件夹时顺手入库，几百张一串行同样会慢到像卡死
+            await mapLimit(destFiles, 4, async (dest) => {
               const r = await importImageToFolder(dest, libraryFolderId, tags, generation);
               if (r.ok) {
                 if (r.duplicate) importSkipped++;
@@ -662,7 +970,8 @@ export function register(app, ctx) {
               } else {
                 importErrors.push({ file: path.basename(dest), error: r.error || '入库失败' });
               }
-            }
+            });
+            importErrors.sort((a, b) => naturalCompare(a.file, b.file));
           } catch (err) {
             importErrors.push({ file: '', error: err instanceof Error ? err.message : String(err) });
           }
@@ -743,11 +1052,12 @@ export function register(app, ctx) {
             : await listImageFilesDeep(dir);
         const notSquare = [];
         const errors = [];
-        for (const name of names) {
+        // 并发 6：整棵树动辄几千张，逐张读 EXIF 尺寸会慢到用户以为卡死
+        await mapLimit(names, 6, async (name) => {
           const abs = safeChildRel(dir, name);
           if (!abs) {
             errors.push({ file: String(name), error: '文件名不合法或不是图片' });
-            continue;
+            return;
           }
           try {
             const { width, height } = await imageSize(abs);
@@ -758,7 +1068,8 @@ export function register(app, ctx) {
           } catch (err) {
             errors.push({ file: String(name), error: err instanceof Error ? err.message : String(err) });
           }
-        }
+        });
+        notSquare.sort((a, b) => naturalCompare(a.file, b.file));
         items.push({ code, dir, total: names.length, notSquare, errors });
       }
       res.json({ items });
@@ -847,10 +1158,33 @@ export function register(app, ctx) {
         }
         try {
           const r = it?.rect || {};
-          const x = Math.min(1, Math.max(0, Number(r.x) || 0));
-          const y = Math.min(1, Math.max(0, Number(r.y) || 0));
-          const w = Math.min(1 - x, Math.max(0.01, Number(r.w) || 1));
-          const h = Math.min(1 - y, Math.max(0.01, Number(r.h) || 1));
+          const num = (v, lo, hi, dflt) => {
+            const n = Number(v);
+            return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+          };
+          // 允许负数/超过 1：这就是「向外扩图」，超出的部分用纯色补齐
+          const x = num(r.x, -1.5, 2.5, 0);
+          const y = num(r.y, -1.5, 2.5, 0);
+          const w = num(r.w, 0.01, 3, 1);
+          const h = num(r.h, 0.01, 3, 1);
+          const fill = parseFillColor(it?.fill);
+          const masks = parseMasks(it?.masks);
+          const outside =
+            x < -1e-6 || y < -1e-6 || x + w > 1 + 1e-6 || y + h > 1 + 1e-6;
+          // 扩图或补色才走合成路径；纯内裁保持原来的快速路径（行为完全不变）
+          if (outside || masks.length) {
+            const out = await composeAndReplace(abs, { x, y, w, h }, fill, masks, items.length);
+            items.push({
+              code,
+              file: out.file,
+              cropped: true,
+              width: out.width,
+              height: out.height,
+              extended: outside,
+              painted: masks.length > 0,
+            });
+            continue;
+          }
           const { width, height } = await imageSize(abs);
           if (!width || !height) throw new Error('读不到图片尺寸');
           const left = Math.round(x * width);
@@ -868,6 +1202,95 @@ export function register(app, ctx) {
     })
   );
 
+  /**
+   * 批量白平衡 / 调色（按文件夹）。
+   * items: [{ code, dir, files?: string[], params }] —— 一个文件夹一条，各自一套参数；
+   * 像素算法与图库调色一致，原地覆盖，尺寸不变（写回后 1:1 检查依旧有效）。
+   */
+  app.post(
+    '/api/barcode/adjust',
+    asyncRoute(async (req, res) => {
+      const input = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (!input.length) return res.status(400).json({ error: '没有要调色的文件夹' });
+
+      const items = [];
+      let total = 0;
+      for (const it of input) {
+        const code = String(it?.code || '').trim();
+        let dir;
+        try {
+          dir = assertFolder(it?.dir);
+        } catch (err) {
+          items.push({
+            code,
+            dir: String(it?.dir || ''),
+            files: 0,
+            failures: [{ file: '', error: err instanceof Error ? err.message : String(err) }],
+          });
+          continue;
+        }
+        let params;
+        try {
+          params = normalizeAdjust(it?.params || {});
+          if (isEmptyAdjust(params)) throw new Error('这个文件夹还没有调色参数');
+        } catch (err) {
+          items.push({
+            code,
+            dir,
+            files: 0,
+            failures: [{ file: '', error: err instanceof Error ? err.message : String(err) }],
+          });
+          continue;
+        }
+
+        let names;
+        try {
+          const asked = Array.isArray(it?.files) ? it.files.map((f) => String(f || '')) : [];
+          names = asked.length ? asked : await listImageFilesDeep(dir);
+        } catch (err) {
+          items.push({
+            code,
+            dir,
+            files: 0,
+            failures: [{ file: '', error: err instanceof Error ? err.message : String(err) }],
+          });
+          continue;
+        }
+        if (!names.length) {
+          items.push({ code, dir, files: 0, failures: [{ file: '', error: '文件夹里没有图片' }] });
+          continue;
+        }
+
+        const failures = [];
+        const renamed = [];
+        let files = 0;
+        // 并发 4：单张要做一次整图解码 + 逐像素重算 + 重编码，再高只会抢内存
+        await mapLimit(names, 4, async (name, i) => {
+          const abs = safeChildRel(dir, name);
+          if (!abs) {
+            failures.push({ file: name, error: '文件名不合法或不是图片' });
+            return;
+          }
+          try {
+            const finalName = await adjustAndReplace(abs, params, i);
+            files += 1;
+            // HEIC 会落成同名 .jpg：把改名结果告诉前端，缩略图地址要跟着换
+            if (finalName !== name) renamed.push({ from: name, to: finalName });
+          } catch (err) {
+            failures.push({ file: name, error: err instanceof Error ? err.message : String(err) });
+          }
+        });
+        failures.sort((a, b) => naturalCompare(a.file, b.file));
+        total += files;
+        items.push({ code, dir, files, failures, renamed });
+      }
+      // 这里不广播 barcode 事件：一次「应用到全部」会按夹发几百个请求，
+      // 每来一个都让页面重读全部文件夹/图片清单会把界面拖死。前端调色台自己维护状态，
+      // 回到「图片编号」时那一步的 effect 会重新读盘。
+      res.json({ items, total });
+    })
+  );
+
   /* 编号前列出产品文件夹里的图片，让用户自己选哪五张排最前 */
   app.get(
     '/api/barcode/folder-images',
@@ -879,6 +1302,33 @@ export function register(app, ctx) {
         return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
       }
       res.json({ files: await listImageFilesDeep(dir) });
+    })
+  );
+
+  /* 批量版：已整理好的历史文件夹动辄几百上千个产品夹，逐个发请求会把页面拖死 */
+  app.post(
+    '/api/barcode/folder-images',
+    asyncRoute(async (req, res) => {
+      const dirs = (Array.isArray(req.body?.dirs) ? req.body.dirs : [])
+        .map((d) => String(d || ''))
+        .filter(Boolean)
+        .slice(0, 500);
+      if (!dirs.length) return res.status(400).json({ error: '没有要读取的文件夹' });
+      const results = new Array(dirs.length);
+      // 并发 8：只是 readdir，不需要更激进
+      await mapLimit(dirs, 8, async (raw, i) => {
+        try {
+          const dir = assertFolder(raw);
+          results[i] = { dir, files: await listImageFilesDeep(dir) };
+        } catch (err) {
+          results[i] = {
+            dir: raw,
+            files: [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      });
+      res.json({ results });
     })
   );
 
@@ -1069,6 +1519,24 @@ export function register(app, ctx) {
       // 同上：代数只取一次，中途切库就整批失败，不能把记录写进另一个库
       const generation = getLibraryGeneration();
 
+      // 进度推送：前端按 importId 收「入库 1234/5678」。几千张时不推的话，
+      // 界面会长时间停在「正在登记到图库…」，用户只能以为卡死了。
+      const importId = String(req.body?.importId || '').slice(0, 64);
+      let lastEmit = 0;
+      const emitProgress = (done, total) => {
+        if (!importId) return;
+        const now = Date.now();
+        if (now - lastEmit < 400 && done < total) return;
+        lastEmit = now;
+        try {
+          sseBroadcast('barcode-import', { importId, done, total });
+        } catch {
+          /* 推送失败不影响入库 */
+        }
+      };
+
+      // 第一步：校验 + 建图库层级 + 列文件（纯读目录，很快）
+      const jobs = [];
       for (const g of input) {
         const code = safeCodeName(g?.code);
         const folderInput = String(g?.folder || '');
@@ -1081,6 +1549,7 @@ export function register(app, ctx) {
             importErrors: [{ file: '', error: '编码为空，已跳过该组' }],
             libraryFolderId: null,
           });
+          jobs.push(null);
           continue;
         }
 
@@ -1096,6 +1565,7 @@ export function register(app, ctx) {
             importErrors: [{ file: '', error: err instanceof Error ? err.message : String(err) }],
             libraryFolderId: null,
           });
+          jobs.push(null);
           continue;
         }
         // 只允许入库「输出根目录/日期」下面的文件夹，避免误把源图登记进库
@@ -1108,45 +1578,89 @@ export function register(app, ctx) {
             importErrors: [{ file: '', error: '文件夹不在「输出根目录/日期」下' }],
             libraryFolderId: null,
           });
+          jobs.push(null);
           continue;
         }
 
-        let imported = 0;
-        let importSkipped = 0;
-        const importErrors = [];
-        let libraryFolderId = null;
+        const job = {
+          index: results.length,
+          folder,
+          code,
+          names: [],
+          importErrors: [],
+          libraryFolderId: null,
+          imported: 0,
+          importSkipped: 0,
+        };
+        results.push(null); // 占位，保持与入参同序
+        jobs.push(job);
         try {
-          const names = await listImageFilesDeep(folder);
-          if (!names.length) {
-            importErrors.push({ file: '', error: '文件夹里没有图片' });
+          job.names = await listImageFilesDeep(folder);
+        } catch (err) {
+          job.importErrors.push({ file: '', error: err instanceof Error ? err.message : String(err) });
+          continue;
+        }
+        if (!job.names.length) {
+          job.importErrors.push({ file: '', error: '文件夹里没有图片' });
+          continue;
+        }
+        const folderName = path.basename(folder);
+        // 已选文件夹可能多级嵌套：分类/日期/编码 逐级落位，别把中间层拍平
+        job.libraryFolderId = ensureFolderPath(
+          dateFolderId,
+          [safeCodeName(g.subfolder) ? String(g.subfolder) : '', folderName].filter(Boolean).join('/')
+        );
+        const mainSku = cleanTag(g.mainSku) || (String(g.code || '').match(/^(\d{4,6})/)?.[1] || '');
+        job.tags = [...new Set([cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean))];
+      }
+
+      // 第二步：真正入库。单张要做一次整图解码 + 缩略图编码，串行跑几千张要十几分钟；
+      // 并发 4 让 IO 与编码重叠，同时不至于把内存和 CPU 抢爆。
+      const tasks = [];
+      for (const job of jobs) {
+        if (!job || !job.names.length) continue;
+        for (const name of job.names) tasks.push({ job, name });
+      }
+      let done = 0;
+      emitProgress(0, tasks.length);
+      await mapLimit(tasks, 4, async ({ job, name }) => {
+        try {
+          const r = await importImageToFolder(
+            path.join(job.folder, name),
+            job.libraryFolderId,
+            job.tags,
+            generation
+          );
+          if (r.ok) {
+            if (r.duplicate) job.importSkipped++;
+            else job.imported++;
           } else {
-            const folderName = path.basename(folder);
-            const sub = safeCodeName(g.subfolder);
-            const subFolderId = sub ? ensureFolderUnderParent(dateFolderId, sub) : dateFolderId;
-            libraryFolderId = ensureFolderUnderParent(subFolderId, folderName);
-            const mainSku = cleanTag(g.mainSku) || (String(g.code || '').match(/^(\d{4,6})/)?.[1] || '');
-            const tags = [
-              ...new Set(
-                [cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean)
-              ),
-            ];
-            for (const name of names) {
-              const r = await importImageToFolder(path.join(folder, name), libraryFolderId, tags, generation);
-              if (r.ok) {
-                if (r.duplicate) importSkipped++;
-                else imported++;
-              } else {
-                importErrors.push({ file: name, error: r.error || '入库失败' });
-              }
-            }
+            job.importErrors.push({ file: name, error: r.error || '入库失败' });
           }
         } catch (err) {
-          importErrors.push({ file: '', error: err instanceof Error ? err.message : String(err) });
+          job.importErrors.push({ file: name, error: err instanceof Error ? err.message : String(err) });
+        } finally {
+          done++;
+          emitProgress(done, tasks.length);
         }
-        importedTotal += imported;
-        importSkippedTotal += importSkipped;
-        results.push({ code, folder, imported, importSkipped, importErrors, libraryFolderId });
+      });
+
+      for (const job of jobs) {
+        if (!job) continue;
+        // 单张失败按文件名排序：并发完成顺序不稳定，别让错误列表跟着乱跳
+        job.importErrors.sort((a, b) => naturalCompare(a.file, b.file));
+        importedTotal += job.imported;
+        importSkippedTotal += job.importSkipped;
+        results[job.index] = {
+          code: job.code,
+          folder: job.folder,
+          imported: job.imported,
+          importSkipped: job.importSkipped,
+          importErrors: job.importErrors,
+          libraryFolderId: job.libraryFolderId,
+        };
       }
+      emitProgress(tasks.length, tasks.length);
 
       res.json({
         ok: true,

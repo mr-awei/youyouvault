@@ -3,6 +3,26 @@ import path from 'node:path';
 import { db, getLibraryGeneration, getSettings, withTransaction } from './db.js';
 import { isFolderVisible, lockedFolders } from './lib/privacy.js';
 import { commonDirOf } from './lib/paths.js';
+import { liveBus } from './live-bus.js';
+
+/**
+ * 文件夹树有变化（导入/入库自动建夹、删除夹）时通知主进程广播 SSE。
+ * 导入一张新图会按磁盘目录建一整条夹链，几千张图就是几千次调用：
+ * 这里合并成 0.8s 一次，前端每次收到只重拉一遍树。
+ */
+let folderNotifyTimer = null;
+function notifyFoldersChanged() {
+  if (folderNotifyTimer) return;
+  folderNotifyTimer = setTimeout(() => {
+    folderNotifyTimer = null;
+    try {
+      liveBus.emit('folders-changed', {});
+    } catch {
+      /* 广播失败不影响建夹 */
+    }
+  }, 800);
+  folderNotifyTimer.unref?.();
+}
 
 /**
  * 文件夹树：Eagle 式「虚拟树 + 一图多夹」，但导入时按磁盘真实目录自动建树。
@@ -25,6 +45,7 @@ export function ensureFolderByRelDir(relDir, expectGen = null) {
   let parentPath = '/';
   let leaf = null;
   let anchor = '';
+  let created = false;
   const now = new Date().toISOString();
   const find = db.prepare('SELECT id, path, anchor_path FROM folders WHERE name = ? AND parent_id IS ?');
   const insert = db.prepare(
@@ -51,7 +72,9 @@ export function ensureFolderByRelDir(relDir, expectGen = null) {
     leaf = id;
     parentId = id;
     parentPath = selfPath;
+    created = true;
   }
+  if (created) notifyFoldersChanged();
   return leaf;
 }
 
@@ -385,6 +408,7 @@ export function createVirtualFolder(name, parentId = null) {
     .run(nm, parentId ?? null, '', '', now, now);
   const id = Number(ins.lastInsertRowid);
   db.prepare('UPDATE folders SET path = ? WHERE id = ?').run(parentPath + id + '/', id);
+  notifyFoldersChanged();
   return id;
 }
 
@@ -540,6 +564,7 @@ export function renameFolder(id, name) {
   if (!nm) throw new Error('文件夹名称不能为空');
   const r = db.prepare('UPDATE folders SET name = ?, updated_at = ? WHERE id = ?').run(nm, new Date().toISOString(), id);
   if (!r.changes) throw new Error('文件夹不存在');
+  notifyFoldersChanged();
 }
 
 /** LIKE 通配符转义：配合 `ESCAPE '\'` 把 % _ \ 变成字面量 */
@@ -556,16 +581,18 @@ export function deleteFolder(id) {
   // 未转义的 _ 会变成单字符通配符，误删同级兄弟文件夹。
   const like = escapeLike(f.path) + '%';
   // 关联表与 folders 的两次 DELETE 必须同进同退，否则中断会留下指向已删文件夹的悬挂关联
-  return withTransaction(() => {
-    const count = db
+  const count = withTransaction(() => {
+    const c = db
       .prepare("SELECT COUNT(*) AS c FROM folders WHERE path LIKE ? ESCAPE '\\'")
       .get(like).c;
     db.prepare(
       "DELETE FROM image_folders WHERE folder_id IN (SELECT id FROM folders WHERE path LIKE ? ESCAPE '\\')"
     ).run(like);
     db.prepare("DELETE FROM folders WHERE path LIKE ? ESCAPE '\\'").run(like);
-    return count;
+    return c;
   });
+  notifyFoldersChanged();
+  return count;
 }
 
 /** 把一批图片加入某个文件夹（一图可多夹；返回实际新增的关联数） */

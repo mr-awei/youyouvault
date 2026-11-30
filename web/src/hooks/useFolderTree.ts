@@ -1,5 +1,6 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api, quiet } from '../api';
+import { subscribeEvents } from '../events';
 import type { FolderNode, ImageItem } from '../types';
 import { confirmDialog, promptDialog } from '../components/Dialogs';
 import i18n from '../i18n';
@@ -38,6 +39,32 @@ export function useFolderTree({
       .then((r) => setFolders(r.folders))
       .catch(quiet);
   }, []);
+
+  /**
+   * 后台自动建夹的推送：导入素材、条码入库都会在磁盘层级下新建一串文件夹，
+   * 以前前端完全收不到通知，树要等彻底退出软件重开才正确（用户反馈过多次）。
+   * 两个来源：
+   *   - folders：服务端 folders.js 建夹/删夹后合并推送（已按 0.8s 合并）；
+   *   - library：导入进度与「监听自动入库」也会改夹里的张数，但没有新建夹时
+   *     不会触发 folders。只认导入相关的那几条，普通写操作的 { path } 不重拉树。
+   * 这里再防抖 300ms：导入期间每秒最多重拉一次。
+   */
+  useEffect(() => {
+    let timer = 0;
+    const scheduleReload = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => reload(), 300);
+    };
+    const offFolders = subscribeEvents('folders', scheduleReload);
+    const offLibrary = subscribeEvents('library', (d) => {
+      if (d?.source === 'ingest' || d?.running === true || d?.imported != null) scheduleReload();
+    });
+    return () => {
+      offFolders();
+      offLibrary();
+      window.clearTimeout(timer);
+    };
+  }, [reload]);
 
   // 进入某个文件夹（含后代聚合视图）
   const enterFolder = useCallback(

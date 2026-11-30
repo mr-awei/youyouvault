@@ -104,6 +104,15 @@ liveBus.on('canvas-add', (ids) => {
   if (Array.isArray(ids) && ids.length) sseBroadcast('canvas', { ids });
 });
 
+/**
+ * 导入/入库自动建夹、删夹时刷新左侧文件夹树。
+ * 这些夹是 folders.js 在后台建的（不经过 /api/folders 路由），以前前端完全不知情，
+ * 必须彻底退出软件重开才能看到新文件夹（用户反馈的「导入完树还是旧的」）。
+ */
+liveBus.on('folders-changed', () => {
+  sseBroadcast('folders', { source: 'disk' });
+});
+
 let importState = { running: false, progress: 0, message: '', result: null };
 
 /**

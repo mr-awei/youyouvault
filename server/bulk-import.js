@@ -53,6 +53,12 @@ function resolveMaxDepth() {
 }
 
 const CHUNK = 400;       // 每批发现 / 查询 / 提交的文件数
+/**
+ * 发现批次单独调小：一条流水线是「发现 400 → 全部派生完 → 再发现下一批」，
+ * 批越大首批图出现得越晚，进度也以 400 为台阶跳（用户看到的就是「每次只导入 400 张」）。
+ * 64 一批：首批图 1~2 秒内就能出现在列表里，进度是连续爬的。
+ */
+const DISCOVER_CHUNK = 64;
 const QUERY_CHUNK = 400; // 单条 IN 查询的路径数
 const FLUSH_SIZE = 64;   // 积累多少条派生结果就回填一次
 const FLUSH_MS = 400;    // 或最多等多久就回填一次
@@ -483,7 +489,7 @@ export async function bulkImportLocal({
   };
 
   const localNameSeq = { n: 0 };
-  for await (const rawChunk of walkChunks(dirs, CHUNK, (dir) => {
+  for await (const rawChunk of walkChunks(dirs, DISCOVER_CHUNK, (dir) => {
     if (result.depthSkippedDirs.length < 20) result.depthSkippedDirs.push(dir);
   })) {
     const chunk = await materializeLocalChunk(

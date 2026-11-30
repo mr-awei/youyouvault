@@ -59,10 +59,17 @@ export function startEditJob(ids, op, params = {}) {
     op === 'crop' && params.rects && typeof params.rects === 'object' && !Array.isArray(params.rects)
       ? params.rects
       : null;
+  // 逐文件夹调色：调色台按文件夹分组，每个文件夹一套参数，adjusts = { imageId: 参数 }
+  const adjusts =
+    op === 'adjust' && params.adjusts && typeof params.adjusts === 'object' && !Array.isArray(params.adjusts)
+      ? params.adjusts
+      : null;
   const label =
     (op === 'crop'
       ? `裁切 ${rects ? '逐张框选' : params.ratio && params.ratio !== 'free' ? params.ratio : '自由框'}`
-      : 'Camera Raw 调色') + (saveMode === 'copy' ? '（另存副本）' : '');
+      : adjusts
+        ? '逐文件夹调色'
+        : 'Camera Raw 调色') + (saveMode === 'copy' ? '（另存副本）' : '');
   Object.assign(state, {
     running: true,
     cancelled: false,
@@ -82,7 +89,7 @@ export function startEditJob(ids, op, params = {}) {
   const saveOpts = { saveMode, targetDir: String(params.targetDir || '').trim(), addToLibrary: !!params.addToLibrary };
   const normalized =
     op === 'adjust'
-      ? { ...normalizeAdjust(params), ...saveOpts }
+      ? { ...normalizeAdjust(params), adjusts, ...saveOpts }
       : {
           ratio: params.ratio,
           rect: params.rect,
@@ -125,7 +132,19 @@ async function run(ids, op, params) {
         const per = params.rects ? params.rects[id] || params.rects[String(id)] || null : null;
         await cropImage(id, per ? { ...params, ratio: 'free', rect: per } : params);
       } else {
-        await adjustImage(id, params);
+        // 逐文件夹调色：该图所属文件夹有自己的参数就用它，没有就保持整批共用参数
+        const per = params.adjusts ? params.adjusts[id] || params.adjusts[String(id)] : null;
+        await adjustImage(
+          id,
+          per
+            ? {
+                ...normalizeAdjust(per),
+                saveMode: params.saveMode,
+                targetDir: params.targetDir,
+                addToLibrary: params.addToLibrary,
+              }
+            : params
+        );
       }
       state.done++;
     } catch (err) {

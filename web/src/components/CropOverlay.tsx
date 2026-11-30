@@ -34,40 +34,47 @@ export function initialRect(ratio: string, imageAspect: number): CropRect {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** 保持比例缩回 [0,1] 内 */
-function fitRect(r: CropRect): CropRect {
+/**
+ * 保持比例缩回可见范围。
+ * expand > 0 时可见范围是 [-expand, 1+expand]：允许把框拖到原图外，
+ * 超出的部分由服务端用背景色补齐（扩图）。
+ */
+function fitRect(r: CropRect, expand = 0): CropRect {
+  const lo = -expand;
+  const span = 1 + 2 * expand;
   let { x, y, w, h } = r;
-  if (w > 1) {
-    const k = 1 / w;
-    w = 1;
+  if (w > span) {
+    const k = span / w;
+    w = span;
     h *= k;
   }
-  if (h > 1) {
-    const k = 1 / h;
-    h = 1;
+  if (h > span) {
+    const k = span / h;
+    h = span;
     w *= k;
   }
   w = Math.max(MIN_SIZE, w);
   h = Math.max(MIN_SIZE, h);
-  x = clamp(x, 0, 1 - w);
-  y = clamp(y, 0, 1 - h);
+  x = clamp(x, lo, 1 + expand - w);
+  y = clamp(y, lo, 1 + expand - h);
   return { x, y, w, h };
 }
 
 /** 锁定比例：mode 是被拖动的句柄（n/s/e/w 可组合），start 是拖动起始框 */
-function lockAspect(r: CropRect, start: CropRect, rn: number, mode: string): CropRect {
+function lockAspect(r: CropRect, start: CropRect, rn: number, mode: string, expand = 0): CropRect {
   let { x, y, w, h } = r;
+  const span = 1 + 2 * expand;
   const cx = start.x + start.w / 2;
   const cy = start.y + start.h / 2;
   if (mode === 'e' || mode === 'w') {
     // 水平边：宽度主导，垂直居中
-    if (w / rn > 1) w = rn;
+    if (w / rn > span) w = rn * span;
     h = w / rn;
     y = cy - h / 2;
     if (mode === 'w') x = start.x + start.w - w;
   } else if (mode === 'n' || mode === 's') {
     // 垂直边：高度主导，水平居中
-    if (h * rn > 1) h = 1 / rn;
+    if (h * rn > span) h = span / rn;
     w = h * rn;
     x = cx - w / 2;
     if (mode === 'n') y = start.y + start.h - h;
@@ -80,7 +87,7 @@ function lockAspect(r: CropRect, start: CropRect, rn: number, mode: string): Cro
     if (mode.includes('w')) x = start.x + start.w - w;
     if (mode.includes('n')) y = start.y + start.h - h;
   }
-  return fitRect({ x, y, w, h });
+  return fitRect({ x, y, w, h }, expand);
 }
 
 interface Props {
@@ -92,15 +99,21 @@ interface Props {
   ratio: string;
   value: CropRect;
   onChange: (v: CropRect) => void;
+  /**
+   * 允许把框拖出原图的比例（0.22 = 每边最多扩 22%）。
+   * 条码流程里为了「把主体装进方框」需要向外扩图，图库裁切仍是 0（行为不变）。
+   */
+  expand?: number;
 }
 
 /**
  * 裁切选框：拖边框/拖动内部即可调整区域，锁比例时自动约束。
  * 事件全部走 pointer events（鼠标与触屏统一）。
  */
-export default function CropOverlay({ frame, imageAspect, ratio, value, onChange }: Props) {
+export default function CropOverlay({ frame, imageAspect, ratio, value, onChange, expand = 0 }: Props) {
   const dragRef = useRef<{ mode: string; sx: number; sy: number; start: CropRect } | null>(null);
   const rn = useMemo(() => ratioNormOf(ratio, imageAspect), [ratio, imageAspect]);
+  const ex = Math.max(0, expand);
 
   const onDown = useCallback(
     (e: React.PointerEvent, mode: string) => {
@@ -120,25 +133,30 @@ export default function CropOverlay({ frame, imageAspect, ratio, value, onChange
       const dy = (e.clientY - d.sy) / Math.max(1, frame.height);
       const s = d.start;
       if (d.mode === 'move') {
-        onChange({ x: clamp(s.x + dx, 0, 1 - s.w), y: clamp(s.y + dy, 0, 1 - s.h), w: s.w, h: s.h });
+        onChange({
+          x: clamp(s.x + dx, -ex, 1 + ex - s.w),
+          y: clamp(s.y + dy, -ex, 1 + ex - s.h),
+          w: s.w,
+          h: s.h,
+        });
         return;
       }
       const r: CropRect = { x: s.x, y: s.y, w: s.w, h: s.h };
       if (d.mode.includes('w')) {
-        const nx = clamp(s.x + dx, 0, s.x + s.w - MIN_SIZE);
+        const nx = clamp(s.x + dx, -ex, s.x + s.w - MIN_SIZE);
         r.x = nx;
         r.w = s.x + s.w - nx;
       }
-      if (d.mode.includes('e')) r.w = clamp(s.w + dx, MIN_SIZE, 1 - s.x);
+      if (d.mode.includes('e')) r.w = clamp(s.w + dx, MIN_SIZE, 1 + ex - s.x);
       if (d.mode.includes('n')) {
-        const ny = clamp(s.y + dy, 0, s.y + s.h - MIN_SIZE);
+        const ny = clamp(s.y + dy, -ex, s.y + s.h - MIN_SIZE);
         r.y = ny;
         r.h = s.y + s.h - ny;
       }
-      if (d.mode.includes('s')) r.h = clamp(s.h + dy, MIN_SIZE, 1 - s.y);
-      onChange(rn === null ? fitRect(r) : lockAspect(r, s, rn, d.mode));
+      if (d.mode.includes('s')) r.h = clamp(s.h + dy, MIN_SIZE, 1 + ex - s.y);
+      onChange(rn === null ? fitRect(r, ex) : lockAspect(r, s, rn, d.mode, ex));
     },
-    [frame.width, frame.height, onChange, rn]
+    [frame.width, frame.height, onChange, rn, ex]
   );
 
   const onUp = useCallback(() => {

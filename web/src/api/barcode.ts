@@ -194,11 +194,55 @@ export const barcodeAPI = {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
 
-  /** 批量裁切台：按每张图各自的裁切框原地覆盖（条码流程里的文件夹图片尚未入库） */
+  /**
+   * 批量裁切台：按每张图各自的裁切框原地覆盖（条码流程里的文件夹图片尚未入库）。
+   * rect 允许超出 0~1 = 向外扩图，超出部分用 fill 纯色补齐；
+   * masks 是画笔/套索补色（坐标相对原图归一化），和裁切一起一次写完。
+   */
   barcodeCropRects: (
-    items: { code: string; dir: string; file: string; rect: { x: number; y: number; w: number; h: number } }[]
+    items: {
+      code: string;
+      dir: string;
+      file: string;
+      rect: { x: number; y: number; w: number; h: number };
+      fill?: string;
+      masks?: { kind: 'brush' | 'poly'; points: [number, number][]; width?: number }[];
+    }[]
   ) =>
-    request<{ items: { code: string; file: string; cropped: boolean; error?: string }[] }>('/api/barcode/crop-rects', {
+    request<{
+      items: {
+        code: string;
+        file: string;
+        cropped: boolean;
+        width?: number;
+        height?: number;
+        extended?: boolean;
+        painted?: boolean;
+        error?: string;
+      }[];
+    }>('/api/barcode/crop-rects', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+
+  /**
+   * 批量白平衡 / 调色：每个文件夹一套参数，原地覆盖（图片此时还没入库）。
+   * 尺寸不变，所以不影响之前的 1:1 检查结果。
+   */
+  barcodeAdjust: (
+    items: { code: string; dir: string; files?: string[]; params: Record<string, unknown> }[]
+  ) =>
+    request<{
+      items: {
+        code: string;
+        dir: string;
+        files: number;
+        failures: { file: string; error: string }[];
+        renamed?: { from: string; to: string }[];
+      }[];
+      total: number;
+    }>('/api/barcode/adjust', {
       method: 'POST',
       body: JSON.stringify({ items }),
       timeoutMs: LONG_TIMEOUT_MS,
@@ -207,6 +251,14 @@ export const barcodeAPI = {
   /** 列出某个产品文件夹里的图片（编号前让用户自己挑前五张） */
   barcodeFolderImages: (dir: string) =>
     request<{ files: string[] }>(`/api/barcode/folder-images?${new URLSearchParams({ dir })}`),
+
+  /** 批量列文件夹里的图片：几百上千个产品夹时逐个请求会把页面拖死 */
+  barcodeFolderImagesMany: (dirs: string[]) =>
+    request<{ results: { dir: string; files: string[]; error?: string }[] }>('/api/barcode/folder-images', {
+      method: 'POST',
+      body: JSON.stringify({ dirs }),
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
 
   /** 按用户选定的顺序（或默认拍摄顺序）把图片重命名成 1.jpg、2.jpg… */
   barcodeNumber: (folders: { code: string; dir: string; files?: string[] }[]) =>
@@ -222,6 +274,8 @@ export const barcodeAPI = {
     date: string;
     dateFolder?: string;
     parentFolderId?: number | null;
+    /** 用于订阅入库进度（SSE barcode-import） */
+    importId?: string;
     groups: { code: string; folder: string; productName?: string; mainSku?: string; subfolder?: string }[];
   }) =>
     request<BarcodeImportResponse>('/api/barcode/import', {
@@ -250,9 +304,9 @@ export const barcodeAPI = {
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 
-  /** 列出一级子文件夹与图片数：直接选一个已整理好的文件夹生成报表 */
+  /** 递归列出产品文件夹：name 是末级文件夹名（SKU），rel 是相对路径（拼磁盘路径用） */
   barcodeSubfolders: (dir: string) =>
-    request<{ ok: boolean; dir: string; folders: { name: string; files: number }[] }>(
+    request<{ ok: boolean; dir: string; folders: { name: string; rel: string; files: number }[] }>(
       `/api/barcode/subfolders?${new URLSearchParams({ dir })}`
     ),
 };

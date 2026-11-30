@@ -28,7 +28,8 @@ import { subscribeEvents } from '../events';
 import BatchCropStudio, { type CropItem } from '../components/BatchCropStudio';
 import Select from '../components/Select';
 import i18n from '../i18n';
-import type { FolderNode } from '../types';
+import type { AdjustParams, FolderNode } from '../types';
+import BatchWbStudio from '../components/BatchWbStudio';
 
 interface Props {
   onToast: (msg: string, kind?: 'info' | 'error') => void;
@@ -125,17 +126,21 @@ function needManualPicks(code: string) {
   return platformOf(code) === 'eBay';
 }
 
-/** 九个固定步骤：识别 → 查询 → 核对 → 建夹 → 构图 → 编号 → 入库 → 上传 → 报表 */
+/** 十个固定步骤：识别 → 查询 → 核对 → 建夹 → 构图 → 白平衡 → 编号 → 入库 → 上传 → 报表 */
 type StepKey =
   | 'scan'
   | 'resolve'
   | 'review'
   | 'copy'
   | 'ratio'
+  | 'wb'
   | 'number'
   | 'import'
   | 'upload'
   | 'report';
+
+/** 需要区分平台、可以单独圈选文件夹的步骤（共用同一排一键圈选按钮） */
+type PickStep = 'ratio' | 'number' | 'import' | 'upload';
 
 const STEP_DEFS: { key: StepKey; title: string }[] = [
   { key: 'scan', title: '识别主 SKU' },
@@ -143,6 +148,7 @@ const STEP_DEFS: { key: StepKey; title: string }[] = [
   { key: 'review', title: '核对编码' },
   { key: 'copy', title: '创建文件夹' },
   { key: 'ratio', title: '1:1 构图' },
+  { key: 'wb', title: '白平衡' },
   { key: 'number', title: '图片编号' },
   { key: 'import', title: '入库' },
   { key: 'upload', title: '上传 OMS' },
@@ -229,12 +235,17 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   /** 正在读图片清单：读的过程中别急着报「读不到图片」 */
   const [numberReading, setNumberReading] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  /** 已整理好的历史文件夹可能上千个：编号行分批渲染，别一次挂上几千张缩略图 */
+  const [numberRowLimit, setNumberRowLimit] = useState(60);
   /** 入库结果 */
   const [imported, setImported] = useState<BarcodeImportResponse | null>(null);
   const [uploadedOk, setUploadedOk] = useState(false);
   const [reported, setReported] = useState(false);
   const [uploads, setUploads] = useState<Record<string, UploadOutcome>>({});
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
+  /** 入库进度（SSE barcode-import 推送）：几千张时不让吸底条一直转圈没有数字 */
+  const [barcodeImportProgress, setBarcodeImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const importIdRef = useRef('');
   const [oms, setOms] = useState<OmsStatus | null>(null);
   const [omsQuerying, setOmsQuerying] = useState(false);
   /** 日期文件夹名：默认跟 date 一致，会从输出根目录的同级目录学习命名格式 */
@@ -256,9 +267,13 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   /** 手动分组：当前勾选的图片（相对源目录） */
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [moveTarget, setMoveTarget] = useState('ungrouped');
-  /** 直接生成报表 / 上传：用户选一个「包含若干产品文件夹」的目录 */
+  /** 直接生成报表 / 上传：用户选一个「包含若干产品文件夹」的目录（支持多级嵌套） */
   const [manualDir, setManualDir] = useState('');
-  const [manualFolders, setManualFolders] = useState<{ name: string; files: number }[]>([]);
+  /**
+   * 已选文件夹里的产品夹。name = 末级文件夹名（当 SKU 用），
+   * rel = 相对已选目录的路径（历史素材常是 年/月/日期/编码 多级）。
+   */
+  const [manualFolders, setManualFolders] = useState<{ name: string; rel: string; files: number }[]>([]);
   /** 手动目录里各 SKU 的 OMS 产品名（生成 Excel / 上传核对用） */
   const [manualNames, setManualNames] = useState<Record<string, string>>({});
   /** 调整图片归属：来源文件夹 / 目标文件夹 / 已选图片 */
@@ -269,8 +284,33 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   /** 第 5 步：复用图库里的批量裁切台，直接裁输出文件夹里还没入库的图 */
   const [cropStudioOpen, setCropStudioOpen] = useState(false);
   const [cropStudioItems, setCropStudioItems] = useState<CropItem[]>([]);
-  /** 参与 1:1 检查/裁切的文件夹；默认全选（eBay 必须 1:1），用户可取消勾选跳过 */
-  const [ratioInclude, setRatioInclude] = useState<Record<string, boolean>>({});
+  /**
+   * 第 6 步：批量矫正白平衡。
+   * 每个文件夹一套独立参数（key = 小写目录），切换文件夹不会带着上一夹的数值。
+   */
+  const [wbOpen, setWbOpen] = useState(false);
+  const [wbParams, setWbParams] = useState<Record<string, AdjustParams>>({});
+  const [wbApplied, setWbApplied] = useState<Record<string, { files: number }>>({});
+  const [wbSkipped, setWbSkipped] = useState(false);
+  /**
+   * 每个步骤各自「参与哪些文件夹」。
+   * 需要区分平台的步骤（1:1 构图 / 图片编号 / 入库 / 上传）都用同一排一键圈选：
+   * 全选 / 只选 eBay / 只选 非eBay / 全不选，再逐个微调。
+   */
+  const [folderPick, setFolderPick] = useState<Record<PickStep, Record<string, boolean>>>({
+    ratio: {},
+    number: {},
+    import: {},
+    upload: {},
+  });
+  /**
+   * 本次真正被改写过的文件夹（key = 小写目录）。
+   * 300 个文件夹跑一趟，通常只有几个被裁过：上传时默认只传这些，
+   * 并把「改了哪些 / 哪些本来就合格」明确告诉用户，别让人对着 307 条瞎猜。
+   */
+  const [changedDirs, setChangedDirs] = useState<Record<string, { code: string; files: number }>>({});
+  /** 上传时只传改动过的文件夹（默认开；没有改动记录时不显示这个选项） */
+  const [onlyChangedUpload, setOnlyChangedUpload] = useState(true);
   /** 输出根目录落在哪个库内部（决定「已在库内就别重复入库」以及入库落位层级） */
   const [rootLib, setRootLib] = useState<{
     inside: { id: number; name: string; active: boolean; relPath: string[] } | null;
@@ -315,6 +355,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         total: Number(p.total) || 0,
         elapsedMs: Number(p.elapsedMs) || 0,
       });
+    });
+    return off;
+  }, []);
+
+  // 入库进度：几千张时后端每 400ms 推一次「已登记 X/Y」
+  useEffect(() => {
+    const off = subscribeEvents('barcode-import', (d) => {
+      const p = d as { importId?: string; done?: number; total?: number };
+      if (!p?.importId || p.importId !== importIdRef.current) return;
+      setBarcodeImportProgress({ done: Number(p.done) || 0, total: Number(p.total) || 0 });
     });
     return off;
   }, []);
@@ -427,6 +477,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         const f = queue.shift();
         if (!f) return;
         try {
+          // 末级文件夹名才是 SKU：多级嵌套时 rel 是 10月/20261009/编码，不能整串去查
           const r = await api.omsProductLookup(f.name);
           if (r.displayName) out[f.name] = r.displayName;
         } catch {
@@ -438,10 +489,21 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     return out;
   };
 
-  // 分隔符跟随用户选的目录：macOS/Linux 上用「\」拼出来的路径在服务端 stat 不到
-  const manualFolderPath = (name: string) => {
+  // 分隔符跟随用户选的目录：macOS/Linux 上用「\」拼出来的路径在服务端 stat 不到。
+  // rel 可能是多级（10月/20261009/编码），逐段拼接，避免 Windows 上混用分隔符。
+  const manualFolderPath = (rel: string) => {
     const base = manualDir.replace(/[\\/]+$/, '');
-    return `${base}${manualDir.includes('\\') ? '\\' : '/'}${name}`;
+    const sep = manualDir.includes('\\') ? '\\' : '/';
+    return `${base}${sep}${String(rel)
+      .split(/[\\/]+/)
+      .filter(Boolean)
+      .join(sep)}`;
+  };
+
+  /** rel 的父级（相对已选目录）：入库时作为图库层级，保留 10月/20261009 这层 */
+  const manualSubfolder = (rel: string) => {
+    const parts = String(rel).split(/[\\/]+/).filter(Boolean);
+    return parts.length > 1 ? parts.slice(0, -1).join('/') : '';
   };
 
   /** 重新读已选文件夹：用户在资源管理器里增删/改名后同步列表，别拿旧名字去上传 */
@@ -514,13 +576,33 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setUploadProgress(null);
     setUploadedOk(false);
     setReported(false);
+    // 换了一批文件夹，上一次的「哪些被改过」/白平衡参数就不作数了
+    setChangedDirs({});
+    setWbParams({});
+    setWbApplied({});
+    setWbSkipped(false);
     // 裁切台是独立弹层，不关掉的话它还挂着上一批的路径，保存会写回已经不存在的目录
     setCropStudioOpen(false);
     setCropStudioItems([]);
   };
 
+  /** 记下「这几个文件夹的文件被改写过」：上传步骤据此只传改动过的 */
+  const markChanged = (list: { dir: string; code: string; files: number }[]) => {
+    const useful = list.filter((it) => it.dir && it.files > 0);
+    if (!useful.length) return;
+    setChangedDirs((prev) => {
+      const next = { ...prev };
+      for (const it of useful) {
+        const key = it.dir.toLowerCase();
+        next[key] = { code: it.code || next[key]?.code || '', files: it.files };
+      }
+      return next;
+    });
+  };
+
   /**
    * 选一个已经整理好的父文件夹（里面是若干 SKU 子文件夹），编号/入库/上传/报表共用。
+   * 支持多级嵌套：2026/10月/20261009/编码 会一直找到最后的编码夹，中间层不会被当成 SKU。
    * target 传 null 表示不锁步骤：落在第一条还没做的步骤（通常是 1:1 检查），由步骤条自己决定。
    */
   const pickManualReportDir = async (target: StepKey | null = 'report') => {
@@ -529,7 +611,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     try {
       const res = await api.barcodeSubfolders(dir);
       if (!res.folders.length) {
-        onToast('这个文件夹里没有子文件夹，请选择包含若干产品文件夹的目录', 'error');
+        onToast('这个文件夹里没有找到产品文件夹（含图片的目录），换一个包含产品图的父目录试试', 'error');
         return;
       }
       // 换成另一批文件夹时，编号/入库/上传/报表的旧结果不能带过来
@@ -538,8 +620,15 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       setManualDir(res.dir);
       setManualFolders(res.folders);
       setManualNames({});
+      setNumberRowLimit(60);
       setStepOverride(target);
-      onToast(`已载入 ${res.folders.length} 个产品文件夹`, 'info');
+      const nested = res.folders.filter((f) => f.rel !== f.name).length;
+      onToast(
+        nested
+          ? `已载入 ${res.folders.length} 个产品文件夹（其中 ${nested} 个在多级子目录里）`
+          : `已载入 ${res.folders.length} 个产品文件夹`,
+        'info'
+      );
       // 产品名只用于 Excel/核对，后台慢慢补，失败也不影响主流程
       void fetchManualNames(res.folders)
         .then(setManualNames)
@@ -701,9 +790,25 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       onToast('请先选择一个包含若干 SKU 子文件夹的父文件夹', 'error');
       return;
     }
+    // 先按平台圈选，再按「只传改动过的」过滤：307 个里通常只有几个被裁过
+    const pickSet = new Set(pickedFolders('upload').map((f) => f.folder.toLowerCase()));
+    const byPick = manualFolders.filter((f) => pickSet.has(manualFolderPath(f.rel).toLowerCase()));
+    if (!byPick.length) {
+      onToast('没有勾选任何文件夹：先用「全选 / 只选 eBay / 只选 非eBay」选一批再上传', 'error');
+      return;
+    }
+    const onlyChanged = onlyChangedUpload && changedList.length > 0;
+    const target = onlyChanged
+      ? byPick.filter((f) => changedDirs[manualFolderPath(f.rel).toLowerCase()])
+      : byPick;
+    const skippedFolders = manualFolders.length - target.length;
+    if (!target.length) {
+      onToast('勾选的文件夹里没有改动过的：取消「只上传改动过的文件夹」再传，或先去裁切', 'error');
+      return;
+    }
     // 上传前补齐 OMS 产品名：后端拿它做名称核对，传空名字会被直接拒掉
     let names = manualNames;
-    const missingNames = manualFolders.filter((f) => !names[f.name]);
+    const missingNames = target.filter((f) => !names[f.name]);
     if (missingNames.length) {
       try {
         names = { ...names, ...(await fetchManualNames(missingNames)) };
@@ -714,13 +819,13 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
     setApplyMode('manual-upload');
     setUploads({});
-    setUploadProgress({ done: 0, total: manualFolders.length });
+    setUploadProgress({ done: 0, total: target.length });
     let done = 0;
     let uploadedTotal = 0;
     let failed = 0;
     try {
-      for (const f of manualFolders) {
-        const folder = manualFolderPath(f.name);
+      for (const f of target) {
+        const folder = manualFolderPath(f.rel);
         setUploads((prev) => ({
           ...prev,
           [folder]: { state: 'uploading', uploaded: 0, skipped: 0, shootCount: 0, message: '正在上传…' },
@@ -754,14 +859,15 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
           }));
         } finally {
           done += 1;
-          setUploadProgress({ done, total: manualFolders.length });
+          setUploadProgress({ done, total: target.length });
         }
       }
       setUploadedOk(failed === 0);
+      const tail = skippedFolders ? `；跳过 ${skippedFolders} 个（未勾选或未改动）` : '';
       onToast(
         failed
-          ? `已上传 ${uploadedTotal} 张；${failed} 个 SKU 没全部传上去，详情见列表`
-          : `已上传 ${uploadedTotal} 张到 OMS`,
+          ? `已上传 ${uploadedTotal} 张${tail}；${failed} 个 SKU 没全部传上去，详情见列表`
+          : `已上传 ${uploadedTotal} 张到 OMS${tail}`,
         failed ? 'error' : 'info'
       );
     } finally {
@@ -787,7 +893,20 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       // 优先保留填了产品名的那一组（上传前要拿它核对后台名称）
       if (!prev || (!prevName && name)) byFolder.set(key, r);
     }
-    const pending = [...byFolder.values()];
+    const all = [...byFolder.values()];
+    // 1) 平台圈选：只传勾上的那些（先传 eBay 再传非 eBay 也行）
+    const pickSet = new Set(pickedFolders('upload').map((f) => f.folder.toLowerCase()));
+    const byPick = all.filter((r) => pickSet.has(r.folder.toLowerCase()));
+    if (!byPick.length) {
+      throw new Error('没有勾选任何文件夹：先用「全选 / 只选 eBay / 只选 非eBay」选一批再上传');
+    }
+    // 2) 只传改动过的文件夹：没被裁切的文件夹 OMS 那边本来就有，重传一遍纯浪费时间
+    const onlyChanged = onlyChangedUpload && changedList.length > 0;
+    const pending = onlyChanged ? byPick.filter((r) => changedDirs[r.folder.toLowerCase()]) : byPick;
+    const skippedFolders = all.length - pending.length;
+    if (!pending.length) {
+      throw new Error('勾选的文件夹里没有改动过的：取消「只上传改动过的文件夹」再传，或先去裁切');
+    }
     setUploads({});
     setUploadProgress({ done: 0, total: pending.length });
     let uploadedTotal = 0;
@@ -843,7 +962,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         setUploadProgress({ done, total: pending.length });
       }
     }
-    return { uploadedTotal, mismatch, failed };
+    return { uploadedTotal, mismatch, failed, skippedFolders };
   };
 
   /**
@@ -927,9 +1046,82 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     : manualFolders.map((f, i) => ({
         sourceIndex: i,
         code: f.name,
-        folder: manualFolderPath(f.name),
-        subfolder: '',
+        folder: manualFolderPath(f.rel),
+        // 多级嵌套时把中间层（10月/20261009）带进图库层级，别把历史结构拍平
+        subfolder: manualSubfolder(f.rel),
       }));
+
+  /**
+   * 参与范围的默认值：1:1 只查 eBay（非 eBay 不必正方形）；编号/入库/上传默认全选。
+   * 一个 eBay 文件夹都没有时，1:1 也退回全选，否则这一步「零个参与」会直接算通过。
+   */
+  const noEbayFolders = !outputFolders.some((f) => platformOf(f.code) === 'eBay');
+  const pickDefault = (step: PickStep, code: string) =>
+    noEbayFolders || step !== 'ratio' || platformOf(code) === 'eBay';
+
+  /** 某一步参与处理的文件夹（默认值 + 用户勾选） */
+  const pickedFolders = (step: PickStep) =>
+    outputFolders.filter((f) => folderPick[step][f.folder] ?? pickDefault(step, f.code));
+
+  /** 某一步参与数量（给「将处理 N 个」这类提示用） */
+  const pickCount = (step: PickStep) => pickedFolders(step).length;
+
+  const setPick = (
+    step: PickStep,
+    next: Record<string, boolean> | ((prev: Record<string, boolean>) => Record<string, boolean>)
+  ) => {
+    setFolderPick((all) => ({
+      ...all,
+      [step]: typeof next === 'function' ? next(all[step]) : next,
+    }));
+  };
+
+  /** 一键圈选：全选 / 只选 eBay / 只选 非eBay / 全不选 */
+  const pickPlatform = (step: PickStep, kind: 'all' | 'ebay' | 'other' | 'none') => {
+    const next: Record<string, boolean> = {};
+    for (const f of outputFolders) {
+      const isEbay = platformOf(f.code) === 'eBay';
+      next[f.folder] =
+        kind === 'all' ? true : kind === 'none' ? false : kind === 'ebay' ? isEbay : !isEbay;
+    }
+    setPick(step, next);
+  };
+
+  /** 一键圈选那一排（1:1 / 编号 / 入库 / 上传 共用）：按钮 + 当前统计 */
+  const pickRow = (step: PickStep, label: string) => {
+    if (!outputFolders.length) return null;
+    const ebayN = outputFolders.filter((f) => platformOf(f.code) === 'eBay').length;
+    const otherN = outputFolders.length - ebayN;
+    return (
+      <div
+        style={{
+          flexBasis: '100%',
+          display: 'flex',
+          gap: 6,
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          marginTop: 2,
+        }}
+      >
+        <span className="hint">参与{label}：</span>
+        <button className="btn sm" onClick={() => pickPlatform(step, 'all')} disabled={applying}>
+          全选（{outputFolders.length}）
+        </button>
+        <button className="btn sm" onClick={() => pickPlatform(step, 'ebay')} disabled={applying}>
+          只选 eBay（{ebayN}）
+        </button>
+        <button className="btn sm" onClick={() => pickPlatform(step, 'other')} disabled={applying}>
+          只选 非eBay（{otherN}）
+        </button>
+        <button className="btn sm ghost" onClick={() => pickPlatform(step, 'none')} disabled={applying}>
+          全不选
+        </button>
+        <span className="hint">
+          当前 {pickCount(step)}/{outputFolders.length}（eBay {ebayN} 个 · 非eBay {otherN} 个）
+        </span>
+      </div>
+    );
+  };
 
   /**
    * 分组号 → 实际输出文件夹。同编码会合并到同一个文件夹，outputFolders 按文件夹去重后
@@ -1023,25 +1215,26 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
   };
 
-  /** 文件夹变化后重置勾选：默认 eBay，用户手动改过的保留；现成文件夹没有平台信息，全部勾上 */
+  /** 文件夹变化后补默认勾选：用户手动改过的保留，新出现的按各步默认值补上 */
   useEffect(() => {
-    setRatioInclude((prev) => {
-      const next: Record<string, boolean> = {};
-      for (const f of outputFolders) {
-        next[f.folder] = prev[f.folder] ?? (applied ? platformOf(f.code) === 'eBay' : true);
-      }
-      return next;
+    setFolderPick((prev) => {
+      const build = (step: PickStep) => {
+        const next: Record<string, boolean> = {};
+        for (const f of outputFolders) {
+          next[f.folder] = prev[step][f.folder] ?? (noEbayFolders || step !== 'ratio' || platformOf(f.code) === 'eBay');
+        }
+        return next;
+      };
+      return { ratio: build('ratio'), number: build('number'), import: build('import'), upload: build('upload') };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [applied, manualDir]);
+  }, [applied, manualDir, manualFolders]);
 
   /**
-   * 第 5 步：检查 1:1。默认只查 eBay 组，用户可勾选其它文件夹一起查；
-   * 现成文件夹没有平台信息，默认全部参与。勾选框必须真的生效，否则就是个点了没反应的摆设。
+   * 第 5 步：检查 1:1。默认只查 eBay 组，用户可一键改选「全选 / 非eBay / 全不选」，
+   * 也能逐个勾。勾选框必须真的生效，否则就是个点了没反应的摆设。
    */
-  const ebayFolders = outputFolders.filter(
-    (f) => ratioInclude[f.folder] ?? (applied ? platformOf(f.code) === 'eBay' : true)
-  );
+  const ebayFolders = pickedFolders('ratio');
   const checkRatios = async () => {
     const items = ebayFolders.map((f) => ({ code: f.code, dir: f.folder }));
     if (!items.length) {
@@ -1170,6 +1363,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         bad.map((it) => ({ code: it.code, dir: it.dir, files: it.notSquare.map((f) => f.file) }))
       );
       setCropReport(res.items);
+      // 记下改写过哪些文件夹：上传时只传这些，不用把 300 个都重传一遍
+      markChanged(
+        res.items
+          .filter((it) => it.cropped.length)
+          .map((it) => ({ dir: it.dir, code: it.code, files: it.cropped.length }))
+      );
       const cropped = res.items.reduce((n, it) => n + it.cropped.length, 0);
       const failedItems = res.items.flatMap((it) => it.errors);
       // 裁完再核一次，确认真的都是 1:1
@@ -1215,16 +1414,29 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     if (!outputFolders.length) return { files: {}, failed: [] };
     setNumberReading(true);
     try {
-      const settled = await Promise.all(
-        outputFolders.map(async (f) => {
-          try {
-            const r = await api.barcodeFolderImages(f.folder);
-            return { dir: f.folder, files: r.files, error: '' };
-          } catch (err) {
-            return { dir: f.folder, files: [] as string[], error: (err as Error).message };
-          }
-        })
-      );
+      // 历史素材的已选文件夹可能上千个产品夹：逐个发请求会把浏览器连接池打满，
+      // 改成一次 200 个批量读（服务端并发 8），几十个批次就能跑完。
+      const BATCH = 200;
+      const dirs = outputFolders.map((f) => f.folder);
+      const batches: string[][] = [];
+      for (let i = 0; i < dirs.length; i += BATCH) batches.push(dirs.slice(i, i + BATCH));
+      const settled = (
+        await Promise.all(
+          batches.map(async (list) => {
+            try {
+              const r = await api.barcodeFolderImagesMany(list);
+              // 按请求顺序取回：服务端回的是解析后的绝对路径，直接用会被大小写/分隔符坑到
+              return list.map((dir, i) => ({
+                dir,
+                files: r.results[i]?.files || [],
+                error: r.results[i]?.error || '',
+              }));
+            } catch (err) {
+              return list.map((dir) => ({ dir, files: [] as string[], error: (err as Error).message }));
+            }
+          })
+        )
+      ).flat();
       const files = Object.fromEntries(settled.map((s) => [s.dir, s.files]));
       setNumberFiles(files);
       setNumberPicks((prev) => sanitizePicks(prev, files));
@@ -1289,7 +1501,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
     const { files, failed: unreadable } = read;
     // 空文件夹编号什么也不会发生：直接跳过，别让它混进「已编号」
-    const targets = outputFolders.filter((f) => (files[f.folder] || []).length > 0);
+    // 按平台圈选只编这批（eBay 要挑前五张、非 eBay 自动编号，分开跑更省事）
+    const targets = pickedFolders('number').filter((f) => (files[f.folder] || []).length > 0);
     if (!targets.length) {
       onToast(
         unreadable.length
@@ -1333,17 +1546,24 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setApplyMode('number');
     try {
       const res = await api.barcodeNumber(folders);
-      setNumbered(res.results);
+      // 可以分批编号（先 eBay 再非 eBay）：按文件夹合并结果，别把上一批冲掉
+      setNumbered((prev) => {
+        const map = new Map((prev || []).map((r) => [r.dir.toLowerCase(), r]));
+        for (const r of res.results) map.set(r.dir.toLowerCase(), r);
+        return [...map.values()];
+      });
       setPickerOpen(false);
       // 编号后磁盘上已经是 1.jpg…：用后端返回的清单回填。直接清空会让缩略图全部空掉
       // （现成文件夹模式还会误报「读不到图片」），重新编号也只能拿着失效的旧文件名去选。
       const byDir = new Map(res.results.map((r) => [r.dir.toLowerCase(), r.files]));
       const byBase = new Map(res.results.map((r) => [pathBase(r.dir).toLowerCase(), r.files]));
-      const nextFiles: Record<string, string[]> = {};
-      const nextPicks: Record<string, string[]> = {};
-      for (const f of outputFolders) {
+      // 只更新这一批真正编号过的文件夹：没参与的保持原清单，别显示成「空的」
+      const nextFiles: Record<string, string[]> = { ...files };
+      const nextPicks: Record<string, string[]> = { ...picksMap };
+      for (const f of targets) {
         const list =
-          byDir.get(f.folder.toLowerCase()) ?? byBase.get(pathBase(f.folder).toLowerCase()) ?? [];
+          byDir.get(f.folder.toLowerCase()) ?? byBase.get(pathBase(f.folder).toLowerCase());
+        if (!list) continue;
         nextFiles[f.folder] = list;
         // 现在的 1.jpg…5.jpg 就是用户刚选的顺序，回填成「已选」：再点「重新编号」不会白跑
         nextPicks[f.folder] = list.slice(0, 5);
@@ -1360,10 +1580,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       // 有失败就不算「编号完成」：步骤条保持未完成，用户能看见并重试，
       // 否则一半目录还是原文件名，后面入库/上传会按错的顺序走
       setNumberFailed(failed);
-      const skipped = outputFolders.length - targets.length;
-      const skippedNote = skipped
-        ? `；跳过 ${skipped} 个空文件夹${unreadable.length ? `（其中 ${unreadable.length} 个读不到）` : ''}`
-        : '';
+      // 跳过分两种：按平台圈选没选上的、选上了但夹里没图的，别混成一句
+      const notPicked = outputFolders.length - pickCount('number');
+      const empty = pickedFolders('number').length - targets.length;
+      const skippedNote = [
+        notPicked ? `按平台圈选跳过 ${notPicked} 个` : '',
+        empty ? `跳过 ${empty} 个空文件夹${unreadable.length ? `（其中 ${unreadable.length} 个读不到）` : ''}` : '',
+      ]
+        .filter(Boolean)
+        .map((s) => `；${s}`)
+        .join('');
       onToast(
         failed
           ? `编号完成：${total} 张，${failed} 个文件夹出错${skippedNote}`
@@ -1410,8 +1636,14 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       return;
     }
     // 不检查「是否已编号」：文件夹可能上一轮就编过号（甚至是在资源管理器里手工改的），
-    // 入库只负责把现有文件登记进图库，随时可以直接跑
-    const groups = outputFolders.map((f) => {
+    // 入库只负责把现有文件登记进图库，随时可以直接跑。
+    // 只入库平台圈选里勾上的那些：eBay / 非 eBay 可以分开跑。
+    const pickImport = pickedFolders('import');
+    if (!pickImport.length) {
+      onToast('没有勾选任何文件夹：先用「全选 / 只选 eBay / 只选 非eBay」选一批再入库', 'error');
+      return;
+    }
+    const groups = pickImport.map((f) => {
       const edit = edits[f.sourceIndex];
       const code = String(edit?.code || f.code || '').trim();
       return {
@@ -1426,6 +1658,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     // 后端只允许入库这两层下面的文件夹，传别的会被拒。
     const importRoot = scan ? rootDir.trim() : pathParent(manualDir);
     const importDateFolder = scan ? dateFolder.trim() || date : pathBase(manualDir);
+    // 入库几千张要跑几分钟：带上 importId 订阅服务端进度，别让界面一直停在「正在登记…」
+    const importId = `import-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    importIdRef.current = importId;
+    setBarcodeImportProgress({ done: 0, total: 0 });
     setApplyMode('import');
     try {
       const result = await api.barcodeImport({
@@ -1433,6 +1669,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         date: date || localToday(),
         dateFolder: importDateFolder || date || localToday(),
         parentFolderId: folderId,
+        importId,
         groups,
       });
       setImported(result);
@@ -1455,6 +1692,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     } catch (err) {
       onToast((err as Error).message, 'error');
     } finally {
+      importIdRef.current = '';
+      setBarcodeImportProgress(null);
       setApplyMode(null);
     }
   };
@@ -1500,6 +1739,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       const up = await uploadAppliedGroups(applied);
       setUploadedOk(up.mismatch === 0 && up.failed === 0);
       const summary = [`已上传 ${up.uploadedTotal} 张到 OMS`];
+      if (up.skippedFolders) summary.push(`跳过 ${up.skippedFolders} 个（未勾选或未改动）`);
       if (up.mismatch) summary.push(`${up.mismatch} 个 SKU 名称不一致`);
       if (up.failed) summary.push(`${up.failed} 个 SKU 没全部传上去，详情见列表`);
       onToast(summary.join('；'), up.mismatch || up.failed ? 'error' : 'info');
@@ -1670,6 +1910,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     // 有不是 1:1 的图就停在这一步：用户手动裁完再检查一次即可继续
     // 没有 eBay 组时这一步无事可做，直接算完成，别让用户卡在「检查 1:1」
     ratio: !ebayFolders.length || (!!ratios && ratios.every((it) => it.notSquare.length === 0)),
+    // 白平衡是可选步骤：应用过任意一个夹，或明确点了「跳过」，都算完成
+    wb: wbSkipped || Object.keys(wbApplied).length > 0,
     // 有失败不算完成：编号/入库里任何一张出错，都要停在原步让用户处理
     number: !!numbered && numberFailed === 0,
     import: (!!imported && importFailed === 0) || importSkipped,
@@ -1710,17 +1952,37 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       : applyMode
         ? RUN_LABELS[applyMode] || '处理中…'
         : '';
-  // 只有上传才有真实进度；别的操作跑起来时别把上一次上传的 x/y 带出来
+  // 只有上传 / 入库有真实进度；别的操作跑起来时别把上一次的 x/y 带出来
+  const runProgress =
+    applyMode === 'upload' || applyMode === 'manual-upload'
+      ? uploadProgress
+      : applyMode === 'import'
+        ? barcodeImportProgress
+        : null;
   const runPct =
-    (applyMode === 'upload' || applyMode === 'manual-upload') &&
-    uploadProgress &&
-    uploadProgress.total > 0
-      ? Math.min(100, Math.round((uploadProgress.done / uploadProgress.total) * 100))
+    runProgress && runProgress.total > 0
+      ? Math.min(100, Math.round((runProgress.done / runProgress.total) * 100))
       : null;
   /** 有子目录里的图时提示一下：编号会把它们统一提到编码夹根 */
   const numberHasNested = Object.values(numberFiles).some((list) =>
     list.some((n) => n.includes('/'))
   );
+
+  /** 1:1 步骤要能一眼分开 eBay / 非eBay，并支持一键圈选（307 个逐个点不现实） */
+  const byCode = (a: { code: string }, b: { code: string }) =>
+    a.code.localeCompare(b.code, 'zh-CN', { numeric: true });
+  const ebayFolderList = outputFolders.filter((f) => platformOf(f.code) === 'eBay').sort(byCode);
+  const otherFolderList = outputFolders.filter((f) => platformOf(f.code) !== 'eBay').sort(byCode);
+  /** 需要处理的文件夹（有非 1:1 图的那些），处理完的会从这个列表里消失 */
+  const ratioBadItems = (ratios || []).filter((it) => it.notSquare.length);
+  /** 本次真正被改写过的文件夹清单 */
+  const changedList = Object.values(changedDirs);
+  const changedFilesTotal = changedList.reduce((n, c) => n + c.files, 0);
+  /** 上传的实际目标数：平台圈选 × 「只传改动过的」两个条件叠加后的结果 */
+  const uploadTargetCount =
+    changedList.length > 0 && onlyChangedUpload
+      ? pickedFolders('upload').filter((f) => changedDirs[f.folder.toLowerCase()]).length
+      : pickCount('upload');
 
   /**
    * 硬缺口：缺完整编码的 SKU、或一个产品文件夹都没有。
@@ -1735,21 +1997,32 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
           return isFullCode(code) ? '' : code || `第 ${i + 1} 组`;
         })
         .filter((s) => !!s)
-    : // 现成文件夹：只有「纯主 SKU」这种明显不是完整编码的才算缺
-      manualFolders.filter((f) => !isFullCode(f.name) && !/^\d{4,6}-/.test(f.name)).map((f) => f.name);
+    : // 现成文件夹：只有「纯主 SKU」这种明显不是完整编码的才算缺。
+      // 同一个编码可能出现在不同日期目录里，去重后再报，别一屏刷几百条同名。
+      [
+        ...new Set(
+          manualFolders.filter((f) => !isFullCode(f.name) && !/^\d{4,6}-/.test(f.name)).map((f) => f.name)
+        ),
+      ];
   const hasFolders = outputFolders.length > 0;
   // 不同步骤只提醒跟自己有关的缺口：还没建文件夹时别在「创建文件夹」这一步报缺文件夹
   const showMissingCode =
     missingCodeSkus.length > 0 &&
     (currentKey === 'copy' ||
       currentKey === 'ratio' ||
+      currentKey === 'wb' ||
       currentKey === 'number' ||
       currentKey === 'import' ||
       currentKey === 'upload' ||
       currentKey === 'report');
   const showMissingFolder =
     !hasFolders &&
-    (currentKey === 'ratio' || currentKey === 'number' || currentKey === 'import' || currentKey === 'upload' || currentKey === 'report');
+    (currentKey === 'ratio' ||
+      currentKey === 'wb' ||
+      currentKey === 'number' ||
+      currentKey === 'import' ||
+      currentKey === 'upload' ||
+      currentKey === 'report');
   const hasHardBlocker = missingCodeSkus.length > 0 || !hasFolders;
 
   /** 进入某一步前必须齐备的东西；返回空串表示可以进入 */
@@ -1767,7 +2040,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       }
       return '';
     }
-    if (key === 'ratio' || key === 'number' || key === 'import') {
+    if (key === 'ratio' || key === 'wb' || key === 'number' || key === 'import') {
       if (!outputFolders.length) return '请先创建产品文件夹（输出目录里至少有一个 SKU 子文件夹）';
       // 入库要把文件夹名当编码写进图库，先补齐编码再进
       if (key === 'import' && missingCodeSkus.length) {
@@ -2206,9 +2479,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
             </button>
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-            {manualFolders.map((f) => (
+            {manualFolders.slice(0, 40).map((f) => (
               <span
-                key={f.name}
+                key={f.rel}
+                title={f.rel}
                 className="hint"
                 style={{
                   padding: '2px 8px',
@@ -2217,15 +2491,18 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   fontFamily: 'ui-monospace, Consolas, monospace',
                 }}
               >
-                {f.name} · {f.files} 张
+                {f.rel} · {f.files} 张
               </span>
             ))}
+            {manualFolders.length > 40 && (
+              <span className="hint">… 另有 {manualFolders.length - 40} 个文件夹（下面的列表可继续查看）</span>
+            )}
           </div>
           {/* 编号步骤：eBay 逐个点 1~5 张，非 eBay 直接按拍摄顺序自动编号 */}
           {currentKey === 'number' && (
             <div style={{ display: 'grid', gap: 10 }}>
-              {manualFolders.map((f) => {
-                const dir = manualFolderPath(f.name);
+              {manualFolders.slice(0, numberRowLimit).map((f) => {
+                const dir = manualFolderPath(f.rel);
                 const files = numberFiles[dir] || [];
                 const picks = numberPicks[dir] || [];
                 const required = needManualPicks(f.name);
@@ -2244,6 +2521,11 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                       <b style={{ fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 12.5 }}>
                         {f.name}
                       </b>
+                      {f.rel !== f.name && (
+                        <span className="hint" title={f.rel}>
+                          {manualSubfolder(f.rel)}
+                        </span>
+                      )}
                       <span className="hint">
                         {files.length} 张 ·{' '}
                         {required
@@ -2316,6 +2598,15 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   </div>
                 );
               })}
+              {manualFolders.length > numberRowLimit && (
+                <button
+                  className="btn sm"
+                  onClick={() => setNumberRowLimit((n) => n + 120)}
+                  style={{ justifySelf: 'start' }}
+                >
+                  显示更多（还有 {manualFolders.length - numberRowLimit} 个文件夹）
+                </button>
+              )}
             </div>
           )}
 
@@ -2335,7 +2626,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                     setMoveSrc(v);
                     setMoveSel([]);
                   }}
-                  options={manualFolders.map((f) => ({ value: f.name, label: f.name }))}
+                  options={manualFolders.map((f) => ({ value: f.rel, label: f.rel }))}
                 />
                 <Select
                   style={{ width: 210 }}
@@ -2343,8 +2634,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   placeholder="目标文件夹"
                   onChange={setMoveDst}
                   options={manualFolders
-                    .filter((f) => f.name !== moveSrc)
-                    .map((f) => ({ value: f.name, label: f.name }))}
+                    .filter((f) => f.rel !== moveSrc)
+                    .map((f) => ({ value: f.rel, label: f.rel }))}
                 />
                 <button
                   className="btn sm primary"
@@ -2738,7 +3029,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   <span>{runText}</span>
                   {runPct !== null && (
                     <span className="hint">
-                      {uploadProgress?.done}/{uploadProgress?.total} · {runPct}%
+                      {runProgress?.done}/{runProgress?.total} · {runPct}%
                     </span>
                   )}
                 </div>
@@ -2846,50 +3137,129 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                     </button>
                   )}
                   <span className="hint">
-                    勾选的文件夹按 1:1 检查；「打开批量裁切」可逐张调整裁切框，或一键自动居中裁剪，裁完点「重新检查 1:1」
+                    勾选的文件夹按 1:1 检查；「打开批量裁切」可逐张调整裁切框，或一键自动居中裁剪，裁完点「重新检查 1:1」。
+                    框可以拖到图片外面（向外扩图，用背景色补齐），穿帮处用画笔/套索补色，都在同一个裁切台里实时看效果。
                   </span>
+                  {/* 307 个文件夹逐个点太费劲：一键圈选放在外面常显，别藏在折叠里（折叠时看不见） */}
+                  {pickRow('ratio', '检查')}
                   <details style={{ flexBasis: '100%' }}>
                     <summary className="hint" style={{ cursor: 'pointer' }}>
                       参与检查的文件夹（默认只查 eBay，可勾选其它平台跳过/一起查）：
                       {ebayFolders.length}/{outputFolders.length}
                     </summary>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
-                      {outputFolders.map((f) => {
-                        const platform = platformOf(f.code) || '未识别';
-                        return (
-                          <label
-                            key={f.folder}
-                            className="hint"
-                            title={f.folder}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: 5,
-                              padding: '3px 8px',
-                              border: '1px solid var(--border)',
-                              borderRadius: 999,
-                              cursor: 'pointer',
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={!!ratioInclude[f.folder]}
-                              onChange={(e) =>
-                                setRatioInclude((prev) => ({ ...prev, [f.folder]: e.target.checked }))
-                              }
-                            />
-                            {f.code} · {platform}
-                          </label>
-                        );
-                      })}
-                    </div>
+                    {[
+                      { key: 'ebay', label: 'eBay', list: ebayFolderList },
+                      { key: 'other', label: '非eBay', list: otherFolderList },
+                    ].map((sec) =>
+                      sec.list.length ? (
+                        <div key={sec.key} style={{ marginTop: 8 }}>
+                          <div className="hint" style={{ marginBottom: 4 }}>
+                            {sec.label} · {sec.list.length} 个
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {sec.list.map((f) => (
+                              <label
+                                key={f.folder}
+                                className="hint"
+                                title={f.folder}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 5,
+                                  padding: '3px 8px',
+                                  border: '1px solid var(--border)',
+                                  borderRadius: 999,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={!!folderPick.ratio[f.folder]}
+                                  onChange={(e) =>
+                                    setPick('ratio', (prev) => ({ ...prev, [f.folder]: e.target.checked }))
+                                  }
+                                />
+                                {f.code}
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null
+                    )}
                   </details>
+
+                  {/* 检查完的账目：哪些文件夹要动、哪些本来就合格、这次到底改了哪些 */}
+                  {ratios && (
+                    <div
+                      className="hint"
+                      style={{ flexBasis: '100%', display: 'grid', gap: 4, lineHeight: 1.7 }}
+                    >
+                      <span>
+                        已检查 {ratios.length} 个文件夹：
+                        {ratioBadItems.length ? (
+                          <>
+                            <b style={{ color: 'var(--warn, #d08b2c)' }}>
+                              需要处理 {ratioBadItems.length} 个 / {notSquareTotal} 张
+                            </b>
+                            （{ratioBadItems.slice(0, 8).map((it) => it.code).join('、')}
+                            {ratioBadItems.length > 8 ? ' 等' : ''}）
+                          </>
+                        ) : (
+                          <b>全部符合 1:1</b>
+                        )}
+                        ；<span style={{ color: 'var(--ok, #2f9e44)' }}>
+                          已符合、不会被改动 {ratios.length - ratioBadItems.length} 个
+                        </span>
+                      </span>
+                      {changedList.length > 0 && (
+                        <span>
+                          本次已改写 <b>{changedList.length}</b> 个文件夹（{changedFilesTotal} 张）：
+                          {changedList.slice(0, 8).map((c) => c.code).join('、')}
+                          {changedList.length > 8 ? ' 等' : ''}
+                          。上传步骤可勾「只上传改动过的文件夹」。
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {currentKey === 'wb' && (
+                <>
+                  <button className="btn primary" onClick={() => setWbOpen(true)} disabled={applying}>
+                    打开批量白平衡
+                  </button>
+                  <button
+                    className="btn ghost"
+                    disabled={applying}
+                    onClick={() => {
+                      setWbSkipped(true);
+                      onToast('已跳过白平衡，可继续下一步', 'info');
+                    }}
+                  >
+                    跳过白平衡
+                  </button>
+                  <span className="hint">
+                    按文件夹分区、大图精调：点一下灰卡/白纸/水泥地这类中性灰，自动算出这个夹的色温色调；
+                    每个文件夹一套参数，只改颜色不改尺寸（1:1 结果不受影响），入库前覆盖保存。
+                  </span>
+                  {Object.keys(wbApplied).length > 0 && (
+                    <span className="hint" style={{ flexBasis: '100%', color: 'var(--ok, #2f9e44)' }}>
+                      已按各夹参数处理 {Object.keys(wbApplied).length} 个文件夹 /{' '}
+                      {Object.values(wbApplied).reduce((n, a) => n + a.files, 0)} 张
+                    </span>
+                  )}
+                  {Object.keys(wbParams).filter((k) => k).length > 0 && (
+                    <span className="hint" style={{ flexBasis: '100%' }}>
+                      已设置 {Object.keys(wbParams).length} 个文件夹的白平衡参数（再打开弹层可继续调）。
+                    </span>
+                  )}
                 </>
               )}
 
               {currentKey === 'number' && (
                 <>
-                  {/* 现成文件夹模式在正文里已经逐文件夹列图，不需要再弹放大面板 */}
+                  {/* 现成文件夹模式在正文里已经逐列图，不需要再弹放大面板 */}
                   {!!scan && (
                     <button className="btn" onClick={() => void openNumberPicker()} disabled={applying}>
                       {applyMode === 'number-read' ? '读取中…' : '选择前五张'}
@@ -2903,6 +3273,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                       ? 'eBay 要点缩略图按点击顺序定 1.jpg 起的前五张（最多 5 张，也可点「选择前五张」放大挑）；非 eBay 不用选，按拍摄顺序自动编号。'
                       : 'eBay 文件夹要自己点满 1~5 张；非 eBay 不用点，按拍摄顺序自动编号。'}
                   </span>
+                  {/* 只是「这次编哪些」：eBay 要挑前五张，非 eBay 自动编号，两边需求不同，能分开跑 */}
+                  {pickRow('number', '编号')}
                   {numberHasNested && (
                     <span className="hint" style={{ color: 'var(--warn, #d08b2c)' }}>
                       有图片在子文件夹里：编号时会把它们统一提到编码文件夹根，再按顺序命名 1.jpg…
@@ -2926,6 +3298,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   >
                     跳过入库
                   </button>
+                  {pickRow('import', '入库')}
+                  {pickCount('import') < outputFolders.length && (
+                    <span className="hint">
+                      只入库 {pickCount('import')} 个文件夹，其余 {outputFolders.length - pickCount('import')} 个跳过。
+                    </span>
+                  )}
                 </>
               )}
 
@@ -2944,6 +3322,32 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   >
                     跳过上传
                   </button>
+                  {/* 只传改动过的：没有改动记录时（例如全程没裁切）不显示，避免误导 */}
+                  {changedList.length > 0 && (
+                    <label
+                      className="hint"
+                      title="只把本次被改写过的文件夹传到 OMS；未改动的文件夹跳过，不重复上传"
+                      style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={onlyChangedUpload}
+                        onChange={(e) => setOnlyChangedUpload(e.target.checked)}
+                      />
+                      只上传改动过的文件夹（{changedList.length} 个 / {changedFilesTotal} 张）
+                    </label>
+                  )}
+                  {pickRow('upload', '上传')}
+                  <span className="hint">
+                    将上传 {uploadTargetCount} 个文件夹
+                    {changedList.length > 0 && onlyChangedUpload
+                      ? `（只含改动过的；未改动的 ${Math.max(0, outputFolders.length - changedList.length)} 个保持不动）`
+                      : ''}
+                    {pickCount('upload') < outputFolders.length
+                      ? `；按平台圈选跳过了 ${outputFolders.length - pickCount('upload')} 个`
+                      : ''}
+                    。
+                  </span>
                 </>
               )}
 
@@ -3005,9 +3409,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   </button>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {manualFolders.map((f) => (
+                  {manualFolders.slice(0, 40).map((f) => (
                     <span
-                      key={f.name}
+                      key={f.rel}
+                      title={f.rel}
                       className="hint"
                       style={{
                         padding: '2px 8px',
@@ -3016,9 +3421,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                         fontFamily: 'ui-monospace, Consolas, monospace',
                       }}
                     >
-                      {f.name} · {f.files} 张
+                      {f.rel} · {f.files} 张
                     </span>
                   ))}
+                  {manualFolders.length > 40 && (
+                    <span className="hint">… 另有 {manualFolders.length - 40} 个</span>
+                  )}
                 </div>
               </div>
             )}
@@ -3147,6 +3555,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                       ? '勾选的图都是 1:1，可以继续编号。'
                       : '没有勾选任何文件夹，跳过 1:1 检查。'
                   : '创建文件夹后，先检查图片是否 1:1。')}
+              {currentKey === 'wb' &&
+                (Object.keys(wbApplied).length
+                  ? `已按各文件夹自己的参数处理 ${Object.keys(wbApplied).length} 个夹 / ${Object.values(
+                      wbApplied
+                    ).reduce((n, a) => n + a.files, 0)} 张`
+                  : '可选步骤：不同产品夹的光线不一样，逐夹点中性灰校正，比统一套一个色温准得多。')}
               {currentKey === 'number' &&
                 (numbered
                   ? `已编号 ${numbered.reduce((n, r) => n + r.files.length, 0)} 张（1.jpg、2.jpg…）`
@@ -3208,6 +3622,19 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
           grouped
           onToast={onToast}
           onClose={() => setCropStudioOpen(false)}
+          onSaved={(folders) => {
+            markChanged(folders);
+            const files = folders.reduce((n, f) => n + f.files, 0);
+            if (files) {
+              onToast(
+                `本次改动 ${folders.length} 个文件夹（${files} 张）：${folders
+                  .slice(0, 4)
+                  .map((f) => f.code)
+                  .join('、')}${folders.length > 4 ? ' 等' : ''}。上传时可只传这些文件夹。`,
+                'info'
+              );
+            }
+          }}
           onDone={() => {
             // 按文件夹保存时裁切台会保持打开：复查比例并刷新分组列表（已裁完的文件夹会消失）
             void checkRatios().then((items) => {
@@ -3216,6 +3643,22 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
               setStepOverride(null);
             });
           }}
+        />
+      )}
+
+      {/* 第 6 步：批量白平衡。文件夹分区 + 大图精调，每个夹一套独立参数 */}
+      {wbOpen && (
+        <BatchWbStudio
+          folders={outputFolders.map((f) => ({ code: f.code, dir: f.folder }))}
+          params={wbParams}
+          setParams={setWbParams}
+          applied={wbApplied}
+          setApplied={setWbApplied}
+          onClose={() => setWbOpen(false)}
+          onToast={onToast}
+          onAppliedFolder={(folder, files) =>
+            markChanged([{ dir: folder.dir, code: folder.code, files }])
+          }
         />
       )}
     </div>

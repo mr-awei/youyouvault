@@ -1,6 +1,6 @@
 # 图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.8.1-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.9.0-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-下载与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#7-架构与数据流)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#9-常用命令)
@@ -53,7 +53,7 @@ Windows 桌面端（Electron）＋ 本地服务（Node）＋ Web UI，同一套�
 每个 Release 说明里都带有该安装包的 **SHA256**，下载后先核对：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.8.1.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.9.0.exe SHA256
 ```
 
 输出的哈希与 Release 说明里的一致才可以安装；不一致说明下载不完整或被替换，请重新下载。
@@ -159,7 +159,7 @@ flowchart LR
 ### 4.6 编辑、标注与增强
 
 - **大图（灯箱）**：左右翻页、空格播放 / 退出、缩放、打星、详情面板、底部缩略图条、幻灯片；打开即预热前后张与高清图
-- **裁切**：单张裁切（比例 / 尺寸 / 自动焦点），全屏批量裁切台
+- **裁切**：单张裁切（比例 / 尺寸 / 自动焦点），全屏批量裁切台；条码流程的 1:1 构图台把「裁切 / 扩图 / 补色」合成一步——选框拖出原图就是向外扩图，超出部分用纯色背景补齐（先按画面边缘自动估色，也能用吸管在图上取色），条码 / 胶带这类穿帮用画笔或套索盖掉；实时预览、可批量扩图
 - **调色**：曝光、曲线、直方图、自动色调、预设观感；全屏调色台另有色轮 / 色板
 - **标注**：画笔与图形标注层，撤销 / 重做，卡片显示标注数
 - **擦除修复**：局部消除（inpaint）
@@ -189,18 +189,20 @@ flowchart LR
 - **本地导入**：拖入 / 粘贴 / 选择目录扫描；内容级去重（MD5）、命名模板、断点续传、冲突识别、导入进度可见、失败可续
 - **目录监听**：指定文件夹，新文件自动导入（递归监听，自动排除回收站 / 缩略图 / `.tuku` / `.library`），可设最大目录深度 1–16
 - **截图入库**：全局 `Ctrl+Shift+S` 区域框选，直接落进当前库
-- **条码 / 编码分文件夹入库**（专业版，9 步向导）：
+- **条码 / 编码分文件夹入库**（专业版，10 步向导）：
   1. 扫描（识别条码）
-  2. 复核候选
-  3. 补编号 / 解析编码
-  4. 按编号重命名（可手动挑图、识别嵌套）
-  5. 比例裁切（eBay 方形校验，可跳批量裁切台）
-  6. 复制入库到「日期 / 编码」层级
-  7. OMS 上传（登录 OMS，按 5 位主 SKU 取完整编码 + 产品图传 OSS）
-  8. 报表
-  9. 收尾（旧文件移到 `.stale`）
+  2. 查询完整编码（5 位主 SKU → 中台）
+  3. 核对编码（缺编码 / 没产品图会拦住）
+  4. 创建文件夹（按「日期 / 编码」复制，可手动挑图、识别嵌套）
+  5. 1:1 构图（eBay 方形校验，可跳批量裁切台）
+  6. 白平衡（按文件夹分区、大图精调，每个夹点一次中性灰定自己的色温色调）
+  7. 图片编号（eBay 手选前五张，非 eBay 按拍摄顺序）
+  8. 入库（登记进图库，层级跟随磁盘目录）
+  9. OMS 上传（登录 OMS，按 5 位主 SKU 取完整编码 + 产品图传 OSS）
+  10. 生成 Excel / 收尾（旧文件移到 `.stale`）
   - 该页面切走不卸载，后台继续跑
-  - **eBay 产品**自己挑前五张并按所选顺序编号；非 eBay 产品跳过手选，按拍摄顺序自动编号
+  - 1:1 / 编号 / 入库 / 上传都能「全选 / 只选 eBay / 只选 非eBay / 全不选」，几百个文件夹不必逐个点
+  - 裁切和白平衡只写回真正需要改的文件，上传时可勾「只上传改动过的文件夹」
   - 产品名与编码写入标签
   - 工作报表可「复制成可直接粘进 Excel 的表格」
 - **移动 / 手工上传**：支持把已入库图片移动到指定编码目录、手工选择文件夹补传
@@ -542,15 +544,15 @@ Get-Content release-build\release-body.md
 # 2 全量验证
 npm run verify
 # 3 提交
-git add -A && git commit -m "chore(release): v1.8.1"
+git add -A && git commit -m "chore(release): v1.9.0"
 # 4 打 tag 并推送（CI 会自动构建、生成 SHA256、发 Release）
-git tag v1.8.1
+git tag v1.9.0
 git push origin main --tags
 ```
 
 - tag 必须是 `v` + 版本号，且与 `package.json` 一致
 - CI 成功后 `/releases/latest` 就是这一版；客户端自动更新从这里取
-- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.8.1`
+- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.9.0`
 - `workflow_dispatch` 只能出 `rolling` 预发布，不能代替正式 tag
 
 ### 11.5 热更
