@@ -194,6 +194,8 @@ export default function CropSettings({
               value={s.noResize ? '' : s.outW}
               placeholder={i18n.t('k6b7c87ca')}
               disabled={disabled || s.noResize}
+              title={i18n.t('cropTip.outW')}
+              aria-label={i18n.t('cropTip.outW')}
               onChange={(e) => {
                 const v = e.target.value.replace(/[^\d]/g, '');
                 const patch: Partial<CropControlState> = { outW: v };
@@ -225,6 +227,8 @@ export default function CropSettings({
               value={s.noResize ? '' : s.outH}
               placeholder={i18n.t('k6b7c87ca')}
               disabled={disabled || s.noResize}
+              title={i18n.t('cropTip.outH')}
+              aria-label={i18n.t('cropTip.outH')}
               onChange={(e) => {
                 const v = e.target.value.replace(/[^\d]/g, '');
                 const patch: Partial<CropControlState> = { outH: v };
@@ -240,7 +244,7 @@ export default function CropSettings({
             />
           </label>
         </div>
-        <label className="lb-radio cs-check">
+        <label className="lb-radio cs-check" title={i18n.t('cropTip.noResize')}>
           <input
             type="checkbox"
             checked={s.noResize}
@@ -279,6 +283,7 @@ export default function CropSettings({
           <button
             className={`btn sm${s.preset === 'custom' ? ' primary' : ''}`}
             disabled={disabled}
+            title={i18n.t('cropTip.custom')}
             onClick={() => applyCustom(s.customW, s.customH)}
           >
             {i18n.t('kf1d4ff50')}
@@ -329,6 +334,8 @@ export default function CropSettings({
             inputMode="decimal"
             value={s.customW}
             disabled={disabled}
+            title={i18n.t('cropTip.custom')}
+            aria-label={i18n.t('cropTip.custom')}
             onChange={(e) => {
               const v = e.target.value.replace(/[^\d.]/g, '');
               onChange({ customW: v });
@@ -341,6 +348,8 @@ export default function CropSettings({
             inputMode="decimal"
             value={s.customH}
             disabled={disabled}
+            title={i18n.t('cropTip.custom')}
+            aria-label={i18n.t('cropTip.custom')}
             onChange={(e) => {
               const v = e.target.value.replace(/[^\d.]/g, '');
               onChange({ customH: v });
@@ -370,10 +379,20 @@ export default function CropSettings({
         </label>
         <p className="cs-tip">{i18n.t('k582224cf')}</p>
         <div className="cs-actions">
-          <button className="btn sm" disabled={disabled || busy} onClick={onCenter}>
+          <button
+            className="btn sm"
+            disabled={disabled || busy}
+            title={i18n.t('cropTip.center')}
+            onClick={onCenter}
+          >
             {centerLabel}
           </button>
-          <button className="btn sm" disabled={disabled || busy} onClick={onFocus}>
+          <button
+            className="btn sm"
+            disabled={disabled || busy}
+            title={i18n.t('cropTip.focus')}
+            onClick={onFocus}
+          >
             {busy ? i18n.t('k0a08b242') : focusLabel}
           </button>
         </div>

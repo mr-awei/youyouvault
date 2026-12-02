@@ -32,9 +32,19 @@ function sha256(buf) {
  *   webRoot: () => string,
  *   shellVersion: string,
  *   hotfix?: { repair: () => Promise<any>, state: () => any } | null,
+ *   isPackaged?: boolean,
  * }} opts
  */
-export function createIntegrity({ appRoot, serverRoot, webRoot, shellVersion, hotfix = null }) {
+export function createIntegrity({
+  appRoot,
+  serverRoot,
+  webRoot,
+  shellVersion,
+  hotfix = null,
+  // 开发模式下 dist/web 每次 vite build 都会换 hash 文件名，与构建期生成清单天然对不上；
+  // 不区分的话「立即校验」会把这堆正常产物报成缺失，用户以为文件被安全软件吃了。
+  isPackaged = true,
+}) {
   const manifestPath = path.join(appRoot, 'electron', 'integrity-manifest.json');
 
   /** @type {any} */
@@ -74,7 +84,10 @@ export function createIntegrity({ appRoot, serverRoot, webRoot, shellVersion, ho
     /** @type {any[]} */
     const corrupted = [];
     let cursor = 0;
-    const files = manifest.files;
+    // 开发模式只比 server/**：前端产物在 dist 里被反复重建，清单不可能一直同步
+    const files = isPackaged
+      ? manifest.files
+      : manifest.files.filter((f) => !String(f.path).startsWith('web/'));
 
     const worker = async () => {
       while (cursor < files.length) {
@@ -106,6 +119,8 @@ export function createIntegrity({ appRoot, serverRoot, webRoot, shellVersion, ho
       missing,
       corrupted,
       at,
+      // 让设置页能看出「这次没比 web 产物，是开发模式」而不是「都检查过了没问题」
+      reason: isPackaged ? '' : '开发模式：未比对前端产物（dist/web 会随构建变化）',
     };
     return last;
   }
@@ -121,6 +136,15 @@ export function createIntegrity({ appRoot, serverRoot, webRoot, shellVersion, ho
    */
   async function repair() {
     if (!last || last.ok) return { ok: true, mode: 'none', note: '文件完整，无需修复' };
+    // 开发模式不碰网络：这里根本没有「安装包 vs 清单」这层关系，
+    // 拉热更包只会得到一条看不懂的「请求失败: https://github.com/...」
+    if (!isPackaged) {
+      return {
+        ok: false,
+        mode: 'installer',
+        note: '开发模式：清单与构建产物不同步属正常，无需修复（发布版才会走已签名补丁包）',
+      };
+    }
     if (!hotfix) {
       return {
         ok: false,

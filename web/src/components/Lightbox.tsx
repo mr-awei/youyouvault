@@ -33,6 +33,7 @@ const LB_PINNED_DEFAULT = ['anno', 'ocr', 'download'];
 import InfoPanel from './lightbox/InfoPanel';
 import EditOpsPanel from './lightbox/EditOpsPanel';
 import { confirmDialog } from './Dialogs';
+import { useDiscardGuard } from '../hooks/useDiscardGuard';
 import type { WbSample } from './AdjustPanel';
 import { useLicense } from '../app/LicenseGate';
 import {
@@ -577,7 +578,8 @@ export default function Lightbox({
       if (editorRef.current) {
         if (e.key === 'Escape') {
           e.preventDefault();
-          setEditor(null);
+          // 动过裁切框就先问一句：一按 Esc 就把框丢了，手快的人会想骂人
+          discardCrop();
         }
         return;
       }
@@ -695,6 +697,40 @@ export default function Lightbox({
    * 依赖项一律用可选链，runCropFocus 里再自己守一次 item。 */
   const imageAspect = item && item.width && item.height ? item.width / item.height : 1;
   const cropRatio = cropRatioStr(crop);
+  /**
+   * 裁切面板里动过没有：用 ref 记（拖框每帧都在 setState，拿 state 当脏标记会被重置逻辑带偏）。
+   * 打开面板时清零，保存成功后也清零。
+   */
+  const cropTouchedRef = useRef(false);
+  const discardCrop = useDiscardGuard(() => cropTouchedRef.current, () => {
+    cropTouchedRef.current = false;
+    setEditor(null);
+    setSaving(false);
+  }, {
+    detail: '裁切框和输出参数都还在内存里，退出后需要重新调。',
+  });
+  /** 调色台：调过参数就直接问（参数已经是 state，天然能判） */
+  const discardColor = useDiscardGuard(colorRoom && !isAdjustDefault(adjust), () => setColorRoom(false), {
+    detail: '调色参数还没保存，退出后需要重新调一遍。',
+  });
+  /**
+   * 顶栏 ✕ 是「退出整个大图」，不是「退出裁切面板」。
+   *
+   * 但裁切框动过之后直接退出就是白框一场 —— 之前 Esc 有确认、鼠标点 ✕ 却直接走，
+   * 同一件事两套结果。这里补上：有未应用的裁切框才问，没动过照旧一键退出。
+   */
+  const requestCloseLightbox = () => {
+    if (!editorRef.current || !cropTouchedRef.current) {
+      onClose();
+      return;
+    }
+    void confirmDialog('裁切框还没应用，关掉预览会丢掉这些调整。仍然关闭？').then((ok) => {
+      if (!ok) return;
+      cropTouchedRef.current = false;
+      setEditor(null);
+      onClose();
+    });
+  };
   /* 焦点检测：与批量裁切台同一个接口。序号令牌保证连点/切图时旧结果不会回填 */
   const focusSeq = useRef(0);
   const runCropFocus = async () => {
@@ -703,7 +739,10 @@ export default function Lightbox({
     setCropFocusBusy(true);
     try {
       const r = await api.imageFocus(item.id, cropFocusRatio(crop, imageAspect));
-      if (my === focusSeq.current && r?.rect) setCropRect(r.rect);
+      if (my === focusSeq.current && r?.rect) {
+        cropTouchedRef.current = true;
+        setCropRect(r.rect);
+      }
     } catch {
       /* 检测失败就保持居中，不打断用户 */
     } finally {
@@ -754,6 +793,7 @@ export default function Lightbox({
     }
     setCrop(defaultCropControls('free'));
     setCropRect({ x: 0, y: 0, w: 1, h: 1 });
+    cropTouchedRef.current = false;
     setAdjust(ADJUST_DEFAULTS);
     setSample(null);
     // 另存副本默认落在原图所在目录，省一次选择
@@ -772,11 +812,16 @@ export default function Lightbox({
     saveMode === 'copy' ? { saveMode: 'copy', targetDir: targetDir.trim(), addToLibrary } : { saveMode: 'overwrite' };
 
   const closeEditor = () => {
+    // 保存成功后的收尾：框已经写回文件了，别再把「未保存」标记带出去
+    cropTouchedRef.current = false;
     setEditor(null);
     setSaving(false);
   };
 
-  const patchCrop = (p: Partial<CropControlState>) => setCrop((s) => ({ ...s, ...p }));
+  const patchCrop = (p: Partial<CropControlState>) => {
+    cropTouchedRef.current = true;
+    setCrop((s) => ({ ...s, ...p }));
+  };
   const cropOut = cropOutputSize(crop);
   // 选框在原图像素上的实际尺寸（「不进行调整」时这就是输出尺寸）
   const cropPixels = {
@@ -1020,7 +1065,11 @@ export default function Lightbox({
       title: i18n.t('k8703f9e7'),
       group: 'tool',
       show: isImage && items.length > 1,
-      run: () => setCmpIds({ left: item.id, right: items[(index + 1) % items.length].id }),
+      run: () => {
+        // 面板渲染后 items 可能已经被换掉（换库 / 改筛选），下标取到空就地回退，别把灯箱炸掉
+        const other = items.length > 1 ? items[(index + 1) % items.length] : item;
+        setCmpIds({ left: item.id, right: (other ?? item).id });
+      },
     },
     {
       key: 'download',
@@ -1139,7 +1188,7 @@ export default function Lightbox({
             className={`btn sm${editor === 'crop' ? ' primary' : ''}`}
             title={!canEdit ? '裁切需要专业版授权' : i18n.t('k61aa5612')}
             disabled={!isImage || !!rotating || !!enhancing || !canEdit}
-            onClick={() => (editor === 'crop' ? closeEditor() : openEditor('crop'))}
+            onClick={() => (editor === 'crop' ? discardCrop() : openEditor('crop'))}
           >
             <IconExpand />
             <span className="lb-txt">{i18n.t('k096cbe88')}</span>
@@ -1149,7 +1198,7 @@ export default function Lightbox({
             className={`btn sm${colorRoom ? ' primary' : ''}`}
             title={!canEdit ? '调色需要专业版授权' : i18n.t('k44a93c0b')}
             disabled={!isImage || !!rotating || !!enhancing || !canEdit}
-            onClick={() => (colorRoom ? setColorRoom(false) : openEditor('color'))}
+            onClick={() => (colorRoom ? discardColor() : openEditor('color'))}
           >
             <IconSun />
             <span className="lb-txt">{i18n.t('k9e368d03')}</span>
@@ -1326,7 +1375,7 @@ export default function Lightbox({
           >
             {item.title}
           </span>
-          <button className="btn ghost sm" onClick={onClose} title={i18n.t('k806092ad')}>
+          <button className="btn ghost sm" onClick={requestCloseLightbox} title={i18n.t('k806092ad')}>
             <IconClose />
             <span className="lb-txt">{i18n.t('kb15d9127')}</span>
             <span className="lb-txt-short">{i18n.t('kb15d9127')}</span>
@@ -1416,7 +1465,10 @@ export default function Lightbox({
             imageAspect={imageAspect}
             ratio={cropRatio}
             value={cropRect}
-            onChange={setCropRect}
+            onChange={(r) => {
+              cropTouchedRef.current = true;
+              setCropRect(r);
+            }}
           />
         )}
         {/* 标注图层：跟随图片实际渲染矩形，坐标存相对原图比例 */}
@@ -1506,7 +1558,7 @@ export default function Lightbox({
             <b>裁切</b>
             <button
               className="btn sm ghost"
-              onClick={closeEditor}
+              onClick={discardCrop}
               title={i18n.t('k4ede3d3e')}
               aria-label={i18n.t('k4ede3d3e')}
             >
@@ -1525,7 +1577,10 @@ export default function Lightbox({
             outputHint={
               cropOut ? i18n.t('k9169a065', { p0: cropOut.w, p1: cropOut.h }) : i18n.t('kc7fddbb3', { p0: cropPixels.w, p1: cropPixels.h })
             }
-            onCenter={() => setCropRect(initialRect(cropRatio, imageAspect))}
+            onCenter={() => {
+              cropTouchedRef.current = true;
+              setCropRect(initialRect(cropRatio, imageAspect));
+            }}
             onFocus={() => void runCropFocus()}
             centerLabel={i18n.t('k942414c4')}
             focusLabel={i18n.t('k5df941c3')}
@@ -1636,7 +1691,7 @@ export default function Lightbox({
           sample={sample}
           onSampleChange={setSample}
           busy={saving}
-          onClose={() => setColorRoom(false)}
+          onClose={discardColor}
           saveBar={
             <>
               <div className="cr-save-mode">
@@ -1826,7 +1881,7 @@ export default function Lightbox({
               </React.Fragment>
             ))}
           <div className="lb-more-sep" />
-          <button className="btn sm ghost" onClick={onClose}>
+          <button className="btn sm ghost" onClick={requestCloseLightbox}>
             <IconClose /> {i18n.t('kb15d9127')}
           </button>
         </div>

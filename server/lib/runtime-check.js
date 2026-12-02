@@ -31,7 +31,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { URL } from 'node:url';
-import { DATA_DIR } from '../config.js';
+import { INSTALLER_CACHE_DIR } from '../config.js';
 
 /**
  * 本文件是 ESM：直接写 `require(...)` 会抛 `require is not defined`。
@@ -41,7 +41,7 @@ import { DATA_DIR } from '../config.js';
 const require = createRequire(import.meta.url);
 
 /** 安装器缓存目录：下载完放这里，避免每次重新下 */
-const CACHE_DIR = path.join(DATA_DIR, '.installer-cache');
+const CACHE_DIR = INSTALLER_CACHE_DIR;
 
 /** 要检测/可安装的运行时组件清单 */
 const COMPONENTS = [

@@ -19,7 +19,7 @@ import path from 'node:path';
 import { db, getLibraryGeneration, getActiveLibrary } from '../db.js';
 import { MODEL_CACHE_DIR, DATA_DIR } from '../config.js';
 import { getTransformers } from './transformers.js';
-import { withDevicePreference } from './onnx-device.js';
+import { FORM, withDevicePreference } from './onnx-device.js';
 import { openIndex } from './clip-index.js';
 import { scanBuckets } from './clip-scan.js';
 
@@ -74,7 +74,8 @@ function getBundle() {
       const processor = await AutoImageProcessor.from_pretrained(MODEL_ID);
       const model = await withDevicePreference(
         (device) => AutoModel.from_pretrained(MODEL_ID, { dtype: 'q8', device, progress_callback: onProgress }),
-        'DINOv2 视觉塔'
+        'DINOv2 视觉塔',
+        { form: FORM.quantized }
       );
       ready = true;
       return { processor, model, RawImage };

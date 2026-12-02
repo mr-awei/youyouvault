@@ -16,9 +16,14 @@ export interface WbFolder {
 
 interface Props {
   folders: WbFolder[];
-  /** 每个文件夹一套参数：key = 小写目录 */
-  params: Record<string, AdjustParams>;
-  setParams: React.Dispatch<React.SetStateAction<Record<string, AdjustParams>>>;
+  /**
+   * 每个文件夹一套参数：key = 小写目录。
+   * 值允许 undefined：没调过的夹子在 map 里根本没有这个键，
+   * 写成 Record<string, AdjustParams> 会让 TS 以为读出来一定有值，漏掉防护就是运行时崩溃
+   * （2026-12-02 那次就是 isAdjustDefault(params[key]) 在开面板时解构了 undefined）。
+   */
+  params: Record<string, AdjustParams | undefined>;
+  setParams: React.Dispatch<React.SetStateAction<Record<string, AdjustParams | undefined>>>;
   /** 已应用过的文件夹（key = 小写目录） */
   applied: Record<string, { files: number }>;
   setApplied: React.Dispatch<React.SetStateAction<Record<string, { files: number }>>>;
@@ -71,6 +76,11 @@ export default function BatchWbStudio({
   const [sample, setSample] = useState<WbSample | null>(null);
   const [busy, setBusy] = useState(false);
   const [run, setRun] = useState<{ done: number; total: number; current: string } | null>(null);
+  /** 缩略图缓存版本：改写像素后 +1，让 240px 那档的浏览器缓存失效 */
+  const [thumbVer, setThumbVer] = useState(0);
+  /** 夹子多的时候没人愿意逐行翻：搜索 + 状态筛选 */
+  const [q, setQ] = useState('');
+  const [scope, setScope] = useState<'all' | 'todo' | 'ready' | 'applied'>('all');
 
   /** 文件夹清单的稳定键：父组件每次渲染都会传新数组，不能拿数组当依赖 */
   const dirsKey = folders.map((f) => f.dir).join('\n');
@@ -108,6 +118,20 @@ export default function BatchWbStudio({
   const filesOf = useCallback((dir: string) => files[keyOf(dir)] || [], [files]);
   const readyCount = folders.filter((f) => !isAdjustDefault(params[keyOf(f.dir)])).length;
   const doneCount = folders.filter((f) => applied[keyOf(f.dir)]).length;
+
+  /** 三百多个夹子逐行翻太费劲：按编码/路径搜，再按状态筛 */
+  const shownFolders = useMemo(() => {
+    const kw = q.trim().toLowerCase();
+    return folders.filter((f) => {
+      if (kw && !f.code.toLowerCase().includes(kw) && !f.dir.toLowerCase().includes(kw)) return false;
+      const p = params[keyOf(f.dir)];
+      const has = !!p && !isAdjustDefault(p);
+      if (scope === 'ready') return has;
+      if (scope === 'applied') return !!applied[keyOf(f.dir)];
+      if (scope === 'todo') return !has;
+      return true;
+    });
+  }, [folders, q, scope, params, applied]);
 
   /** 提前算出「上一夹」的参数，用于一键沿用 */
   const prevParams = useMemo(() => {
@@ -159,6 +183,8 @@ export default function BatchWbStudio({
       if (okFiles) {
         setApplied((prev) => ({ ...prev, [key]: { files: okFiles } }));
         onAppliedFolder?.(folder, okFiles);
+        // 像素被改写了：缩略图换版本，别让列表继续显示处理前的颜色
+        setThumbVer((v) => v + 1);
       }
       // HEIC 会落成同名 jpg：把清单换成新名字，缩略图/预览才不会 404
       const renamed = row?.renamed || [];
@@ -226,6 +252,20 @@ export default function BatchWbStudio({
     );
   };
 
+  /**
+   * busy 时不能关：applyAll 是逐夹 await，中途关窗 onAppliedFolder 就断了 ——
+   * 上层「本次改动」清单记不全，接着上传会漏掉这些文件夹。
+   *
+   * 以前遮罩、✕、底部关闭三个入口全 disabled，用户点哪儿都没反应，也看不出是在跑还是卡死。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast?.('正在写回白平衡，等这一轮跑完再关（中途关掉，这些文件夹上传时会漏）', 'info');
+      return;
+    }
+    onClose();
+  };
+
   const closeRoom = () => {
     setEditDir('');
     setSample(null);
@@ -247,26 +287,38 @@ export default function BatchWbStudio({
     closeRoom();
   };
 
-  const filmstrip: FilmstripItem[] = editFiles.map((f, i) => ({
-    id: i,
-    src: barcodeThumbUrl(editFolder?.dir || '', f, 1600),
-    thumb: barcodeThumbUrl(editFolder?.dir || '', f, 240),
-    title: f,
-  }));
+  // 数组每次渲染都新建的话，调色台里按它做的「预取下一张」会每帧重跑
+  const filmstrip: FilmstripItem[] = useMemo(
+    () =>
+      editFiles.map((f, i) => ({
+        id: i,
+        src: barcodeThumbUrl(editFolder?.dir || '', f, 1600, thumbVer),
+        thumb: barcodeThumbUrl(editFolder?.dir || '', f, 240, thumbVer),
+        title: f,
+      })),
+    [editFiles, editFolder, thumbVer]
+  );
 
   return (
-    <div className="modal-backdrop" onClick={busy ? undefined : onClose}>
+    <div className="modal-backdrop">
+      {/* 遮罩不响应点击：这个面板一开就是几十个夹子逐个过，
+          手一抖点到外面就关掉太亏（参数还在上层状态里，但滚到哪、正在调哪夹全丢了） */}
       <div
         className="modal-card"
         onClick={(e) => e.stopPropagation()}
-        style={{ width: 'min(1040px, 94vw)', maxHeight: '90vh', display: 'flex', flexDirection: 'column' }}
+        style={{ width: 'min(1280px, 97vw)', maxHeight: '90vh', display: 'flex', flexDirection: 'column' }}
       >
         <div className="modal-head">
           <b>
             批量矫正白平衡 · {folders.length} 个文件夹
-            {loading ? '（正在读张数…）' : ` · ${folders.length} 个夹分区处理`}
+            {loading ? '（正在读张数…）' : ` · 已设置 ${readyCount} 个`}
           </b>
-          <button className="btn sm ghost" onClick={onClose} disabled={busy} aria-label="关闭">
+          <button
+            className="btn sm ghost"
+            onClick={requestClose}
+            aria-label="关闭"
+            title={busy ? '正在写回白平衡，等这一轮跑完才能关' : '关闭'}
+          >
             <IconClose size={14} />
           </button>
         </div>
@@ -278,8 +330,34 @@ export default function BatchWbStudio({
             只改颜色不改尺寸，前面的 1:1 检查结果不受影响。
           </p>
 
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', margin: '10px 0 8px' }}>
+            <input
+              className="input"
+              type="search"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="搜编码或路径，例如 45342 / 20261024"
+              style={{ flex: '1 1 220px', minWidth: 170 }}
+            />
+            {([
+              ['all', `全部 ${folders.length}`],
+              ['todo', `未设置 ${folders.length - readyCount}`],
+              ['ready', `已设置 ${readyCount}`],
+              ['applied', `已应用 ${doneCount}`],
+            ] as const).map(([k, label]) => (
+              <button
+                key={k}
+                className={`btn xs${scope === k ? '' : ' ghost'}`}
+                onClick={() => setScope(k)}
+                aria-pressed={scope === k}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
           <div style={{ display: 'grid', gap: 4 }}>
-            {folders.map((f) => {
+            {shownFolders.map((f) => {
               const key = keyOf(f.dir);
               const p = params[key];
               const has = !!p && !isAdjustDefault(p);
@@ -293,17 +371,71 @@ export default function BatchWbStudio({
                     display: 'flex',
                     gap: 8,
                     alignItems: 'center',
-                    padding: '5px 8px',
+                    padding: '7px 8px',
                     border: '1px solid var(--border)',
                     borderRadius: 8,
                   }}
                 >
+                  {/*
+                    前 5 张缩略图：一个夹的光线一致不一致、有没有偏色，
+                    只看一张容易被单张曝光/反光带偏，横铺 5 张基本一眼能判定。
+                    行高按 96px 图走（约等于原来的两行文字高度），换来能看清的预览。
+                  */}
+                  <span
+                    style={{ display: 'flex', gap: 4, flex: '0 0 auto' }}
+                    title={
+                      list.length
+                        ? `${f.code}：前 ${Math.min(5, list.length)} 张，共 ${list.length} 张`
+                        : '这个夹里还没有图片'
+                    }
+                  >
+                    {list.slice(0, 5).map((name) => (
+                      <img
+                        key={name}
+                        src={barcodeThumbUrl(f.dir, name, 240, thumbVer)}
+                        alt=""
+                        title={name}
+                        loading="lazy"
+                        decoding="async"
+                        width={96}
+                        height={96}
+                        style={{
+                          width: 96,
+                          height: 96,
+                          objectFit: 'cover',
+                          borderRadius: 6,
+                          background: 'var(--panel2, #f1f3f5)',
+                          display: 'block',
+                        }}
+                        onError={(e) => {
+                          e.currentTarget.style.visibility = 'hidden';
+                        }}
+                      />
+                    ))}
+                    {!list.length && (
+                      <span
+                        className="hint"
+                        style={{
+                          width: 96,
+                          height: 96,
+                          borderRadius: 6,
+                          background: 'var(--panel2, #f1f3f5)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: 11,
+                        }}
+                      >
+                        {loading ? '…' : '无图'}
+                      </span>
+                    )}
+                  </span>
                   <b
                     style={{
                       fontFamily: 'ui-monospace, Consolas, monospace',
                       fontSize: 12,
                       flex: '0 0 auto',
-                      minWidth: 210,
+                      minWidth: 196,
                     }}
                     title={f.dir}
                   >
@@ -342,7 +474,9 @@ export default function BatchWbStudio({
                       disabled={busy}
                       title="把上一个已设置文件夹的参数复制过来（同批光线相近时省事）"
                       onClick={() =>
-                        setParams((old) => ({ ...old, [key]: { ...prev } }))
+                        // 深拷贝：曲线/色相饱和度这些是嵌套对象，
+                        // 浅拷贝会让两个夹共用同一份，改一个另一个跟着变
+                        setParams((old) => ({ ...old, [key]: structuredClone(prev) }))
                       }
                     >
                       沿用上一夹
@@ -366,6 +500,11 @@ export default function BatchWbStudio({
                 </div>
               );
             })}
+            {!shownFolders.length && (
+              <p className="hint" style={{ padding: '18px 4px' }}>
+                {q || scope !== 'all' ? '没有符合条件的文件夹，改一下搜索词或切回「全部」。' : '这个流程里还没有产品文件夹。'}
+              </p>
+            )}
           </div>
         </div>
 
@@ -375,7 +514,11 @@ export default function BatchWbStudio({
             {run ? `；正在处理 ${run.done + 1}/${run.total}（${run.current}）` : ''}
           </span>
           <div style={{ flex: 1 }} />
-          <button className="btn sm ghost" onClick={onClose} disabled={busy}>
+          <button
+            className="btn sm ghost"
+            onClick={requestClose}
+            title={busy ? '正在写回白平衡，等这一轮跑完才能关' : '关闭'}
+          >
             关闭
           </button>
           <button className="btn sm primary" onClick={() => void applyAll()} disabled={busy || !readyCount}>
@@ -387,7 +530,8 @@ export default function BatchWbStudio({
       {/* 大图精调：复用调色台（吸管 → 自动算色温色调），参数只落在当前文件夹 */}
       {editFolder && curFile && (
         <ColorRoom
-          src={barcodeThumbUrl(editFolder.dir, curFile, 1600)}
+          src={barcodeThumbUrl(editFolder.dir, curFile, 1600, thumbVer)}
+          srcLow={barcodeThumbUrl(editFolder.dir, curFile, 240, thumbVer)}
           title={editFolder.code}
           meta={curFile}
           badge={`${editFiles.length} 张`}

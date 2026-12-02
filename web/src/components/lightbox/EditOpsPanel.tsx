@@ -26,6 +26,18 @@ export default function EditOpsPanel({
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
 
+  /**
+   * 落盘 / 还原的请求还在跑就关面板，onUpdated 没人接，灯箱里还是旧图。
+   * 以前只有按钮 disabled，Esc 和点空白照样直接关 —— 两种操作两种结果。现在统一说一句。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast?.('正在处理原图，等这一轮跑完再关（关掉灯箱里还是旧图）');
+      return;
+    }
+    onClose();
+  };
+
   const load = () => {
     api
       .editOps(item.id)
@@ -103,7 +115,7 @@ export default function EditOpsPanel({
       // 灯箱里的二级面板没走 .modal-card，手动挂上对话框语义：焦点陷阱 + Esc 关闭 + 点空白关闭
       data-a11y-dialog="esc"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div className="modal" style={{ width: 520, maxWidth: '92vw' }}>
@@ -142,7 +154,11 @@ export default function EditOpsPanel({
           )}
         </div>
         <div className="modal-foot" style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-          <button className="btn" disabled={!!busy} onClick={onClose}>
+          <button
+            className="btn"
+            onClick={requestClose}
+            title={busy ? '正在处理原图，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+          >
             {i18n.t('kb15d9127')}
           </button>
           <button className="btn" disabled={!info?.ops.length || !!busy} onClick={clear}>

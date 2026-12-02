@@ -68,14 +68,31 @@ export default function TagMetaDialog({ tag, tags, onClose, onSaved, onToast }: 
     }
   };
 
+  /**
+   * 保存请求还在跑就关窗，onSaved 没人接，标签树里还是旧的分组/颜色。
+   * 数据其实已经存上了，但用户看不到 —— 拦一下并说清楚，别让人以为白改了。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在保存标签，等这一轮跑完再关（关掉标签树不会刷新）');
+      return;
+    }
+    onClose();
+  };
+
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>
             <span className="tag-dot" style={color ? { background: color } : undefined} /> 标签设置 · {tag.tag}
           </b>
-          <button className="btn ghost sm" onClick={onClose} aria-label={i18n.t('kb15d9127')}>
+          <button
+            className="btn ghost sm"
+            onClick={requestClose}
+            aria-label={i18n.t('kb15d9127')}
+            title={busy ? '正在保存，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+          >
             <IconClose />
           </button>
         </div>
@@ -144,7 +161,7 @@ export default function TagMetaDialog({ tag, tags, onClose, onSaved, onToast }: 
         <div className="modal-foot">
           <span style={{ fontSize: 12, color: 'var(--muted)' }}>{i18n.t('kf3d6bfad')}</span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={onClose}>
+            <button className="btn" onClick={requestClose}>
               {i18n.t('k625fb26b')}
             </button>
             <button

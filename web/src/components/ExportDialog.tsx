@@ -89,7 +89,7 @@ export default function ExportDialog({ item, ids, onClose, onToast }: Props) {
 
   // 传送到 body：开在大图预览里时不能继承 .lightbox 的深色浮层变量（否则白卡片白字）
   return createPortal(
-    <div className="modal-backdrop" onMouseDown={(e) => e.stopPropagation()} onClick={onClose}>
+    <div className="modal-backdrop" onMouseDown={(e) => e.stopPropagation()}>
       <div className="modal-card exp-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>{batch ? i18n.t('k7308e29b', { p0: list!.length }) : i18n.t('k0130accd')}</b>

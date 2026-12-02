@@ -115,6 +115,49 @@ test('编码夹里的机位子目录算同一个产品，图片数按递归统�
   );
 });
 
+test('编码夹里又套编码夹：外层当收集夹，里面的编码各自成组', async () => {
+  // 现场事故：摄影师把当天 8 个产品都丢进了第一个产品的夹里，
+  // 结果 143 张图全被算成一个产品，1:1 / 编号 / 入库全部错位。
+  const root = path.join(tmp, '收集夹');
+  const outer = path.join(root, '20261123', '44124-Y01D0001-QC09');
+  touch(path.join(outer, '44124-Y01D0001-QC09', '1.jpg'));
+  touch(path.join(outer, '44124-Y01D0001-QC09', '2.jpg'));
+  touch(path.join(outer, '37641-Y10R0002-A03', '1.jpg'));
+  touch(path.join(outer, '44125-Y01D0001-QC09', '机位A', '1.jpg'));
+  touch(path.join(outer, '46018-Y01Y0001-B02', '1.jpg'));
+  touch(path.join(outer, '46018-Y01Y0001-B02', '正面', '2.jpg'));
+
+  const r = await callSubfolders(root);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(
+    r.body.folders.map((f) => [f.rel, f.name, f.files]),
+    [
+      ['20261123/44124-Y01D0001-QC09/37641-Y10R0002-A03', '37641-Y10R0002-A03', 1],
+      ['20261123/44124-Y01D0001-QC09/44124-Y01D0001-QC09', '44124-Y01D0001-QC09', 2],
+      ['20261123/44124-Y01D0001-QC09/44125-Y01D0001-QC09', '44125-Y01D0001-QC09', 1],
+      ['20261123/44124-Y01D0001-QC09/46018-Y01Y0001-B02', '46018-Y01Y0001-B02', 2],
+    ]
+  );
+});
+
+test('收集夹自己也有图时，只数自己的图，不把子编码夹的张数算进来', async () => {
+  const root = path.join(tmp, '收集夹带图');
+  const outer = path.join(root, '20261123', '44124-Y01D0001-QC09');
+  touch(path.join(outer, '1.jpg'));
+  touch(path.join(outer, '机位A', '2.jpg'));
+  touch(path.join(outer, '37641-Y10R0002-A03', '1.jpg'));
+  touch(path.join(outer, '37641-Y10R0002-A03', '2.jpg'));
+
+  const r = await callSubfolders(root);
+  assert.deepEqual(
+    r.body.folders.map((f) => [f.name, f.files]),
+    [
+      ['44124-Y01D0001-QC09', 2],
+      ['37641-Y10R0002-A03', 2],
+    ]
+  );
+});
+
 test('日期夹用「2026-10-29」这种写法时不能被当成编码夹截断', async () => {
   const root = path.join(tmp, '连字符日期');
   const codeDir = path.join(root, '2026-10-29', '45661-Y01Y0001-QD08');

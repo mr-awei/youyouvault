@@ -41,6 +41,18 @@ export default function CreateLibraryDialog({ onCancel, onDone, onToast, welcome
   const [advanced, setAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  /**
+   * 创建 + 激活是一串请求：中途关窗可能留下「库建好了但没激活」的半成品。
+   * 以前按钮 disabled、点遮罩直接关（modal-a11y 的 Esc 也是点遮罩），两边不一致 —— 统一到这儿。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在创建图库，等这一轮跑完再关（中途关掉可能留下没激活的库）', 'info');
+      return;
+    }
+    onCancel();
+  };
+
   const chooseRoot = async () => {
     const d = await pickFolder();
     if (!d) return;
@@ -84,7 +96,7 @@ export default function CreateLibraryDialog({ onCancel, onDone, onToast, welcome
   };
 
   return (
-    <div className="modal-backdrop" onClick={onCancel}>
+    <div className="modal-backdrop">
       <div
         className="modal-card"
         style={{ maxWidth: 480 }}
@@ -99,7 +111,11 @@ export default function CreateLibraryDialog({ onCancel, onDone, onToast, welcome
             <IconFolder /> {welcome ? i18n.t('ka5ecd271') : i18n.t('k8466b68e')}
           </b>
           {!welcome && (
-            <button className="btn ghost sm" onClick={onCancel}>
+            <button
+              className="btn ghost sm"
+              onClick={requestClose}
+              title={busy ? '正在创建图库，等这一轮跑完才能关' : undefined}
+            >
               <IconClose />
             </button>
           )}
@@ -189,7 +205,7 @@ export default function CreateLibraryDialog({ onCancel, onDone, onToast, welcome
 
         <div className="modal-foot">
           {welcome ? (
-            <button className="btn ghost" onClick={onCancel} disabled={busy}>
+            <button className="btn ghost" onClick={requestClose}>
               {i18n.t('k92636e8c')}
             </button>
           ) : (
@@ -197,7 +213,7 @@ export default function CreateLibraryDialog({ onCancel, onDone, onToast, welcome
           )}
           <div style={{ display: 'flex', gap: 8 }}>
             {!welcome && (
-              <button className="btn" onClick={onCancel}>
+              <button className="btn" onClick={requestClose}>
                 {i18n.t('k625fb26b')}
               </button>
             )}

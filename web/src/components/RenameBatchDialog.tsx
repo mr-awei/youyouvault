@@ -102,12 +102,29 @@ export default function RenameBatchDialog({ ids, items, onClose, onToast, onDone
     }
   };
 
+  /**
+   * 提交中不能关：改名请求还在跑，中途关掉 onDone 没人接，列表里还是旧文件名。
+   * 但以前是按钮 disabled + 遮罩 short-circuit，按哪儿都没反应，看着像卡死 —— 现在给一句提示。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在改名，等这一轮跑完再关（关掉列表不会刷新）', 'info');
+      return;
+    }
+    onClose();
+  };
+
   return (
-    <div className="modal-backdrop" onClick={busy ? undefined : onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>批量重命名 · 已选 {ids.length} 张</b>
-          <button className="btn ghost sm" onClick={onClose} disabled={busy} aria-label={i18n.t('kb15d9127')}>
+          <button
+            className="btn ghost sm"
+            onClick={requestClose}
+            aria-label={i18n.t('kb15d9127')}
+            title={busy ? '正在改名，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+          >
             <IconClose />
           </button>
         </div>
@@ -220,7 +237,7 @@ export default function RenameBatchDialog({ ids, items, onClose, onToast, onDone
         <div className="modal-foot">
           <span style={{ fontSize: 12, color: 'var(--muted)' }}>会同步修改硬盘上的文件名，重名自动追加序号</span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={onClose} disabled={busy}>
+            <button className="btn" onClick={requestClose}>
               取消
             </button>
             <button

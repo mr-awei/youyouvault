@@ -307,7 +307,8 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <>
+      <div className="app">
       {/* 键盘用户不必逐个 Tab 过侧栏 40 多个入口：Tab 第一下就能跳到主内容 */}
       <a className="skip-link" href="#main">
         {i18n.t('kcbe32105')}
@@ -501,6 +502,16 @@ export default function App() {
         </main>
       </div>
       {/* /.app-body */}
+      </div>
+      {/*
+       * 全局浮层（对话框 / toast / 教程 / 命令面板…）必须放在 .app 外面。
+       *
+       * .app 是 position:relative + z-index:1，本身形成层叠上下文：它内部元素写再大的
+       * z-index（toast 9400、灯箱、各种 modal 110）都只等于「.app 这一层」。
+       * 而批量裁切台 / 调色台 / 图像工具箱都是 createPortal 到 body 的（z-index 130+）：
+       * 于是裁切台里点「关闭」弹出的「正在写回」toast、确认框全被工作台盖住，
+       * 用户看到的又是「点了没反应」。放到 .app 的兄弟层，层级才真正生效。
+       */}
 
       <Suspense fallback={null}>
       <AppDialogs
@@ -553,6 +564,6 @@ export default function App() {
         showToast={showToast}
       />
       </Suspense>
-    </div>
+    </>
   );
 }

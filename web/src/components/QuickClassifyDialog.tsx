@@ -27,7 +27,19 @@ export default function QuickClassifyDialog({ ids, folders, currentFolderId, onC
   const [tags, setTags] = useState('');
   const [busy, setBusy] = useState(false);
 
-  useEscClose(onClose);
+  /**
+   * 搬运 + 打标签是两串 await：中途关窗，后面的标签就不打了，图已经移走但标签缺一半。
+   * 以前按钮 disabled、Esc 直接 return，看着就是点了没反应 —— 现在明确说一句。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在分类，等这一轮跑完再关（中途关掉可能只移动了图、标签没打上）', 'info');
+      return;
+    }
+    onClose();
+  };
+
+  useEscClose(requestClose);
 
   const list = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
@@ -82,11 +94,15 @@ export default function QuickClassifyDialog({ ids, folders, currentFolderId, onC
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b><IconZap size={14} /> 快速分类 · {ids.length} 张</b>
-          <button className="btn ghost sm" onClick={onClose} title={i18n.t('k01aadfea')}>
+          <button
+            className="btn ghost sm"
+            onClick={requestClose}
+            title={busy ? '正在分类，等这一轮跑完才能关' : i18n.t('k01aadfea')}
+          >
             <IconClose />
           </button>
         </div>
@@ -147,7 +163,7 @@ export default function QuickClassifyDialog({ ids, folders, currentFolderId, onC
         <div className="modal-foot">
           <span style={{ fontSize: 12, color: 'var(--muted)' }}>{i18n.t('k2999a44f')}</span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={onClose} disabled={busy}>
+            <button className="btn" onClick={requestClose}>
               {i18n.t('k625fb26b')}
             </button>
             <button

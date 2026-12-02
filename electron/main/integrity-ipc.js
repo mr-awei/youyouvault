@@ -50,6 +50,8 @@ function getIntegrity() {
       webRoot: activeWebRoot,
       shellVersion: app.getVersion(),
       hotfix: hotfix(),
+      // 开发模式的 dist/web 每次构建都换 hash，不能按发布版的口径去判「文件缺失」
+      isPackaged: app.isPackaged,
     });
   }
   return instance;

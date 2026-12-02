@@ -4,6 +4,7 @@ import App from './App';
 import { LicenseProvider } from './app/LicenseGate';
 import { applyTheme, getStoredTheme } from './theme';
 import { watchUiScale } from './lib/screen-scale';
+import { installBackdropGuard } from './lib/backdrop-guard';
 import './styles.css';
 import i18n from './i18n';
 
@@ -11,6 +12,8 @@ import i18n from './i18n';
 applyTheme(getStoredTheme());
 // 弹窗尺寸系数：按屏幕分辨率算一次，之后跟随窗口 resize
 watchUiScale();
+// 在弹窗里拖选文字、松手落到遮罩上不该把弹窗关掉（详见 lib/backdrop-guard）
+installBackdropGuard();
 
 /**
  * 全局兜底：事件回调、定时器、未被 catch 的 await 抛错时，React 的错误边界

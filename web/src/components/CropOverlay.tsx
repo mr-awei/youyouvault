@@ -104,13 +104,23 @@ interface Props {
    * 条码流程里为了「把主体装进方框」需要向外扩图，图库裁切仍是 0（行为不变）。
    */
   expand?: number;
+  /** 一次拖拽结束（松手）时回调：用来往撤销栈里记一步，拖动过程中不记 */
+  onCommit?: () => void;
 }
 
 /**
  * 裁切选框：拖边框/拖动内部即可调整区域，锁比例时自动约束。
  * 事件全部走 pointer events（鼠标与触屏统一）。
  */
-export default function CropOverlay({ frame, imageAspect, ratio, value, onChange, expand = 0 }: Props) {
+export default function CropOverlay({
+  frame,
+  imageAspect,
+  ratio,
+  value,
+  onChange,
+  expand = 0,
+  onCommit,
+}: Props) {
   const dragRef = useRef<{ mode: string; sx: number; sy: number; start: CropRect } | null>(null);
   const rn = useMemo(() => ratioNormOf(ratio, imageAspect), [ratio, imageAspect]);
   const ex = Math.max(0, expand);
@@ -132,10 +142,16 @@ export default function CropOverlay({ frame, imageAspect, ratio, value, onChange
       const dx = (e.clientX - d.sx) / Math.max(1, frame.width);
       const dy = (e.clientY - d.sy) / Math.max(1, frame.height);
       const s = d.start;
+      /**
+       * 只有按住 Shift 才允许把框拖出原图（扩图）。
+       * 平时构图就是想在原图里微调，稍一用力拖过边就被判成扩图、还多出一圈补色，
+       * 得先缩回去再来一次 —— 这个门槛必须显式按键才迈得过去。
+       */
+      const exNow = e.shiftKey ? ex : 0;
       if (d.mode === 'move') {
         onChange({
-          x: clamp(s.x + dx, -ex, 1 + ex - s.w),
-          y: clamp(s.y + dy, -ex, 1 + ex - s.h),
+          x: clamp(s.x + dx, -exNow, 1 + exNow - s.w),
+          y: clamp(s.y + dy, -exNow, 1 + exNow - s.h),
           w: s.w,
           h: s.h,
         });
@@ -143,25 +159,28 @@ export default function CropOverlay({ frame, imageAspect, ratio, value, onChange
       }
       const r: CropRect = { x: s.x, y: s.y, w: s.w, h: s.h };
       if (d.mode.includes('w')) {
-        const nx = clamp(s.x + dx, -ex, s.x + s.w - MIN_SIZE);
+        const nx = clamp(s.x + dx, -exNow, s.x + s.w - MIN_SIZE);
         r.x = nx;
         r.w = s.x + s.w - nx;
       }
-      if (d.mode.includes('e')) r.w = clamp(s.w + dx, MIN_SIZE, 1 + ex - s.x);
+      if (d.mode.includes('e')) r.w = clamp(s.w + dx, MIN_SIZE, 1 + exNow - s.x);
       if (d.mode.includes('n')) {
-        const ny = clamp(s.y + dy, -ex, s.y + s.h - MIN_SIZE);
+        const ny = clamp(s.y + dy, -exNow, s.y + s.h - MIN_SIZE);
         r.y = ny;
         r.h = s.y + s.h - ny;
       }
-      if (d.mode.includes('s')) r.h = clamp(s.h + dy, MIN_SIZE, 1 + ex - s.y);
-      onChange(rn === null ? fitRect(r, ex) : lockAspect(r, s, rn, d.mode, ex));
+      if (d.mode.includes('s')) r.h = clamp(s.h + dy, MIN_SIZE, 1 + exNow - s.y);
+      onChange(rn === null ? fitRect(r, exNow) : lockAspect(r, s, rn, d.mode, exNow));
     },
     [frame.width, frame.height, onChange, rn, ex]
   );
 
   const onUp = useCallback(() => {
+    // 只有真的拖过才回调（单击选框内部不等于改框）
+    const dragged = dragRef.current !== null;
     dragRef.current = null;
-  }, []);
+    if (dragged) onCommit?.();
+  }, [onCommit]);
 
   // 像素坐标（相对 frame）
   const px = {

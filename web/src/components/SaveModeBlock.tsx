@@ -36,7 +36,10 @@ export default function SaveModeBlock({ value, onChange, disabled, count, overwr
   return (
     <>
       <div className="lb-save-mode">
-        <label className="lb-radio">
+        <label
+          className="lb-radio"
+          title="直接写回原文件：裁掉的部分不可恢复（设置里开了「非破坏性编辑」时只记操作链，原图不动）"
+        >
           <input
             type="radio"
             name="save-mode-shared"
@@ -46,7 +49,7 @@ export default function SaveModeBlock({ value, onChange, disabled, count, overwr
           />
           <span>{i18n.t('k7eeb7854')}</span>
         </label>
-        <label className="lb-radio">
+        <label className="lb-radio" title="写成新文件，原图一个字都不动；默认就是这个，误点也不会毁图">
           <input
             type="radio"
             name="save-mode-shared"
@@ -66,12 +69,14 @@ export default function SaveModeBlock({ value, onChange, disabled, count, overwr
               placeholder={i18n.t('k60cffa96')}
               readOnly={isDesktop}
               disabled={disabled}
+              title="副本写到哪个目录；留空就落在各自原图旁边"
               onChange={(e) => onChange({ targetDir: e.target.value })}
             />
             {isDesktop && (
               <button
                 className="btn sm"
                 disabled={disabled}
+                title="挑一个目录存放副本"
                 onClick={async () => {
                   const d = await pickFolder();
                   if (d) onChange({ targetDir: d });

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { db } from '../db.js';
-import { DATA_DIR } from '../config.js';
+import { EDIT_BACKUP_DIR } from '../config.js';
 import { removeThumbFiles } from '../thumbs.js';
 
 /**
@@ -14,7 +14,7 @@ import { removeThumbFiles } from '../thumbs.js';
  * 并把关键字段一并记下来，撤销时按备份回滚 + 重建缩略图。
  */
 
-const BACKUP_DIR = path.join(DATA_DIR, 'edit-backups');
+const BACKUP_DIR = EDIT_BACKUP_DIR;
 /** 最多保留的条数 */
 const KEEP_COUNT = 200;
 /**
@@ -28,8 +28,14 @@ function ensureDir() {
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
 }
 
-/** 淘汰过老的备份（含磁盘文件）：条数与总体积双上限 */
-function prune() {
+/**
+ * 淘汰过老的备份（含磁盘文件）：条数与总体积双上限。
+ *
+ * 参数可覆盖是为了维护面板的「立即压缩备份」——用户看到日志/备份目录占了几个 G 时，
+ * 不该只能等下一次编辑触发自动淘汰。注意删行会连带丢版本历史（lib/versions.js
+ * 就是按 edit_history 列版本），所以面板上的文案必须讲清楚「只保留最近 N 份」。
+ */
+export function pruneUndoHistory({ keepCount = KEEP_COUNT, keepBytes = KEEP_BYTES } = {}) {
   // 撤销栈与重做栈分开算：重做栈只是「刚才被撤下来的状态」，不该挤掉还能用的撤销步数
   const rows = db
     .prepare('SELECT id, backup_path, prev_size FROM edit_history WHERE undone = 0 ORDER BY id DESC')
@@ -39,22 +45,34 @@ function prune() {
   rows.forEach((r, i) => {
     bytes += Number(r.prev_size) || 0;
     // 最新一条永远保留，否则刚编辑完的图立刻就撤不回去了
-    if (i >= KEEP_COUNT || (i > 0 && bytes > KEEP_BYTES)) doomed.push(r);
+    if (i >= keepCount || (i > 0 && bytes > keepBytes)) doomed.push(r);
   });
   // 重做栈只留最近一小段：用户连续撤销后重做的窗口通常就是几步
   const redoRows = db
     .prepare('SELECT id, backup_path FROM edit_history WHERE undone = 1 ORDER BY id DESC')
     .all();
   redoRows.forEach((r, i) => {
-    if (i >= KEEP_COUNT / 2) doomed.push({ id: r.id, backup_path: r.backup_path });
+    if (i >= Math.max(1, Math.floor(keepCount / 2))) doomed.push({ id: r.id, backup_path: r.backup_path });
   });
-  if (!doomed.length) return;
+  if (!doomed.length) return { removed: 0, freedBytes: 0 };
+  let freedBytes = 0;
   const del = db.prepare('DELETE FROM edit_history WHERE id = ?');
   for (const r of doomed) {
     del.run(r.id);
+    try {
+      freedBytes += fs.statSync(r.backup_path).size;
+    } catch {
+      /* 文件可能已被手工删掉 */
+    }
     // 异步删：同步 rmSync 删几十 MB 的副本时会把整个服务卡住（编辑是热路径）
     fs.promises.rm(r.backup_path, { force: true }).catch(() => {});
   }
+  return { removed: doomed.length, freedBytes };
+}
+
+/** 内部自动淘汰：每次写备份 / 撤销 / 重做后按默认上限收一次 */
+function prune() {
+  pruneUndoHistory();
 }
 
 /** 新的编辑发生后退掉该图的重做栈：再重做回去已经没有意义（会盖掉刚做的编辑） */

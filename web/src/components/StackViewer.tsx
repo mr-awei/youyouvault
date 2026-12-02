@@ -30,7 +30,19 @@ export default function StackViewer({ stackId, onClose, onChanged, onToast, onOp
     null
   );
 
-  useEscClose(onClose);
+  /**
+   * 换封面 / 移出组 / 合并请求还在跑就关窗，onChanged 没人接，背后的列表还是旧堆叠。
+   * 以前 Esc、点空白、✕ 都是直接关 —— 现在统一说一句再拦。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在处理这个堆叠，等这一轮跑完再关（关掉列表不会刷新）', 'info');
+      return;
+    }
+    onClose();
+  };
+
+  useEscClose(requestClose);
 
   const reload = async (id = sid) => {
     try {
@@ -125,7 +137,7 @@ export default function StackViewer({ stackId, onClose, onChanged, onToast, onOp
   };
 
   return (
-    <div className="stack-viewer" onClick={onClose} data-a11y-dialog="esc" aria-label={i18n.t('kc6856b30')}>
+    <div className="stack-viewer" onClick={requestClose} data-a11y-dialog="esc" aria-label={i18n.t('kc6856b30')}>
       <div className="stack-viewer-card" onClick={(e) => e.stopPropagation()}>
         <div className="stack-viewer-head">
           <b>
@@ -140,7 +152,11 @@ export default function StackViewer({ stackId, onClose, onChanged, onToast, onOp
             <button className="btn sm ghost" disabled={busy} onClick={() => void ungroup()}>
               {i18n.t('k7228c050')}
             </button>
-            <button className="btn ghost sm" onClick={onClose} title={i18n.t('kb15d9127')}>
+            <button
+              className="btn ghost sm"
+              onClick={requestClose}
+              title={busy ? '正在处理，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+            >
               <IconClose />
             </button>
           </div>

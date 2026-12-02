@@ -1331,6 +1331,18 @@
   will-change: transform;
   box-shadow: 0 8px 34px rgba(0, 0, 0, 0.55);
 }
+/* 大图没下来之前垫的低清底图：铺满舞台、轻模糊，只用来给颜色参考 */
+.cr-lowbg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  filter: blur(10px) saturate(1.05);
+  opacity: 0.75;
+  transform: scale(1.01);
+  pointer-events: none;
+}
 .cr-stage .lb-sample-mark {
   position: absolute;
   transform: none;

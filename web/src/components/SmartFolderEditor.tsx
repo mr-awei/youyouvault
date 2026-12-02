@@ -183,7 +183,7 @@ export default function SmartFolderEditor({ initial, onClose, onSubmit }: Props)
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>{initial ? i18n.t('k607a8da0') : i18n.t('k1bc362a1')}</b>

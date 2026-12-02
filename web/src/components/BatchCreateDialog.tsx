@@ -35,7 +35,16 @@ export default function BatchCreateDialog({
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
 
-  useEscClose(onClose);
+  /** 创建请求还在跑就关窗，onFolders / onTags 没人接、侧栏那棵树不会刷新；拦一下但要说明白 */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在创建，等这一轮跑完再关（关掉侧栏不会刷新）', 'info');
+      return;
+    }
+    onClose();
+  };
+
+  useEscClose(requestClose);
 
   const names = text
     .split(/[\r\n,，]+/)
@@ -64,14 +73,18 @@ export default function BatchCreateDialog({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>
             {mode === 'folder' ? i18n.t('kc06d4a24') : i18n.t('k915b34b4')}
             {mode === 'folder' && parentName ? i18n.t('k2ea1da2e', { p0: parentName }) : ''}
           </b>
-          <button className="btn ghost sm" onClick={onClose} title={i18n.t('kb15d9127')}>
+          <button
+            className="btn ghost sm"
+            onClick={requestClose}
+            title={busy ? '正在创建，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+          >
             <IconClose />
           </button>
         </div>
@@ -105,7 +118,7 @@ export default function BatchCreateDialog({
         <div className="modal-foot">
           <span style={{ fontSize: 12, color: 'var(--muted)' }}>{i18n.t('k0daa3ca7')}</span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={onClose} disabled={busy}>
+            <button className="btn" onClick={requestClose}>
               {i18n.t('k625fb26b')}
             </button>
             <button

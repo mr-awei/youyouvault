@@ -249,9 +249,9 @@
       <ul>
         <li><b>Chinese substring search</b>: no tokenisation — two characters match anywhere in title, tags or notes.</li>
         <li><b>Semantic search</b>: describe the scene ('seaside sunset backlit') instead of guessing a filename.</li>
-        <li><b>Local zero-shot tagging</b>: Chinese tags by picture content (people / landscape / product / food / anime…) with no AI account and no network; preview first, then write.</li>
-        <li><b>Search by similar image</b>: CLIP semantics fused with DINOv2 instance features — the same object is found across angles, crops and colour shifts.</li>
-        <li><b>Search by colour</b>: one hex, or a 2–3 colour combo where every colour must actually appear in the frame.</li>
+        <li><b>Local zero-shot tagging</b>: with no AI account and no network, photos get Chinese labels by what is actually in them (people / landscapes / products / food / anime…); preview the result first, then write it into the library.</li>
+        <li><b>Search by image</b>: CLIP semantics and DINOv2 instance matching run together, so the same object is still recognised from another angle, after cropping, or after colour grading.</li>
+        <li><b>Search by colour</b>: give one colour value, or build a palette from 2–3 colours — only photos where every one of those colours really appears in the frame rank at the top.</li>
         <li><b>Search text inside images (OCR)</b>: text in screenshots, documents and posters is searchable too (Windows).</li>
         <li><b>Combined filters</b>: folder + tags + rating + format + resolution tier + colour, narrowing as you stack them.</li>
         <li><b>Saved filters</b>: store the whole search as a 'scene' and jump back to the same screen in one click.</li>
@@ -277,12 +277,12 @@
       <h3>Edit <span class="tag">one step back when you fumble</span></h3>
       <p class="sub">A library shouldn't be a read-only album; everyday edits belong right here.</p>
       <ul>
-        <li><b>Crop / rotate / grade / erase / annotate / AI upscale</b>: upscaling classifies photo / anime / product / screenshot / low-light / noisy first, then picks the model and sharpening (anime goes through the dedicated anime 6B network so line art isn't smeared).</li>
+        <li><b>Crop / rotate / grade / erase / annotate / AI upscale</b>: upscaling first works out whether it is looking at a photo, anime, product shot, screenshot, low-light frame or a noisy one, then picks the model and sharpening strength itself (anime goes through a dedicated anime 6B network, so line art is not rounded off).</li>
         <li><b>Non-destructive editing</b>: the original never changes — edits are an operation log you can undo any time; only 'apply to negative' writes back.</li>
         <li><b>Undo / redo</b>: 200 steps and a 2 GB budget by default; every version can be rolled back.</li>
         <li><b>Batch work</b>: batch crop, batch grade, batch rename, batch metadata, batch OCR.</li>
         <li><b>Auto composition</b>: cropping finds the subject for you.</li>
-        <li><b>Crop, extend and paint in one move</b>: drag the box past the photo edge and the canvas extends with a solid background — the colour is estimated from the image borders first and can be picked with an eyedropper; brush or lasso over barcodes and tape to cover them. The result updates live, and you can push it across hundreds of photos.</li>
+        <li><b>Crop, extend and paint in one move</b>: hold Shift and drag the box past the photo edge to extend — without Shift the box stays inside the photo, so nudging it along an edge never extends by accident. The extra canvas continues the outermost pixels of the photo, so colour, brightness and saturation stay continuous and the seam is invisible. Brush or lasso over barcodes and tape to cover them, with the fill colour taken from the surrounding background (or picked with an eyedropper); Ctrl+wheel zooms in for fine work. The result updates live, and you can push it across hundreds of photos.</li>
         <li><b>Video trim</b>: cut head and tail, export GIF / WebM.</li>
       </ul>
       <p class="foot">Anything that writes back to the original is backed up first, visible in version history.</p>
@@ -504,10 +504,14 @@
 </div>
 
 <div class="foot">
-  TuKu 1.9.0 · Docs updated 2026-11-30 · Benchmarks are medians of 5 samples on Windows with a 20,000-asset library.<br> Features and shortcuts follow the in-app <b>F1</b> tutorial, which this page tracks.
+  TuKu 1.9.1 · Docs updated 2026-12-02 · Benchmarks are medians of 5 samples on Windows with a 20,000-asset library.<br>
+  Features and shortcuts follow the in-app <b>F1</b> tutorial, which this page tracks.
 </div>
 
 </div>
+
+
+
 
 
 

@@ -22,7 +22,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { MODEL_CACHE_DIR } from '../config.js';
 import { downloadModelFile, verifyModelFileDetailed } from '../model-fetch.js';
-import { createOrtSession } from './onnx-device.js';
+import { createOrtSession, FORM } from './onnx-device.js';
 
 /**
  * 模型清单。哈希来自 HuggingFace 文件树 LFS oid / 多次 resolve 下载实测，
@@ -149,7 +149,8 @@ async function getSession(file, def) {
   if (cached) return cached;
   // 顶层不 import：onnxruntime-node 的原生 DLL 链在缺 VC++ 的机器上会直接崩服务
   const ort = await import('onnxruntime-node');
-  const session = await createOrtSession(ort, file, `Real-ESRGAN ${def.id}`);
+  // 这几份权重都是 fp32：整图能落在显卡上，实测比 CPU 快一倍多
+  const session = await createOrtSession(ort, file, `Real-ESRGAN ${def.id}`, { form: FORM.float });
   sessions.set(def.id, session);
   return session;
 }

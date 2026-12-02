@@ -228,6 +228,11 @@
   gap: 8px;
   padding: 14px;
   border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+/* 右栏只有 306px：按钮被挤压时会一个字一行，宁可整块换行也不要竖排 */
+.cs-side .btn {
+  white-space: nowrap;
 }
 .cs-sec-title {
   font-size: 12px;
@@ -345,4 +350,121 @@
   .cs-hint {
     display: none;
   }
+}
+
+/* 手选色的色块按钮：代替原生 input[type=color]（桌面端取色器里的吸管会把光标吞掉） */
+.cs-swatch {
+  width: 40px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.cs-swatch:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.cs-palette {
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.cs-palette-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.cs-palette-row + .cs-palette-row {
+  margin-top: 6px;
+  flex-wrap: nowrap;
+}
+.cs-palette-dot {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.cs-palette-dot:hover {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.cs-palette-hex {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, Consolas, monospace;
+  text-transform: uppercase;
+}
+
+/* 吸管放大镜：跟指针走的小窗，显示周围像素与色号 */
+.cs-loupe {
+  position: absolute;
+  z-index: 60;
+  pointer-events: none;
+  padding: 4px;
+  border-radius: 8px;
+  background: rgba(16, 16, 20, 0.92);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.16);
+  line-height: 0;
+}
+.cs-loupe canvas {
+  display: block;
+  width: 88px;
+  height: 88px;
+  border-radius: 4px;
+  image-rendering: pixelated;
+}
+.cs-loupe-hex {
+  display: block;
+  margin-top: 3px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.2;
+  color: #fff;
+  text-align: center;
+}
+
+/* 当前工具说明：点了工具按钮后在下面常驻一行，不用靠光标形状猜 */
+.cs-tool-now {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+}
+.cs-tool-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--accent, #4c8dff);
+  box-shadow: 0 0 0 3px rgba(76, 141, 255, 0.18);
+}
+
+/* 放大徽标：Ctrl+滚轮缩放后的倍数，点一下回整图 */
+.cs-zoom-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 70;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: rgba(16, 16, 20, 0.72);
+  color: #fff;
+  font: 600 10.5px/1.7 ui-monospace, Consolas, monospace;
+  cursor: pointer;
+  backdrop-filter: blur(2px);
+}
+.cs-zoom-badge:hover {
+  background: rgba(16, 16, 20, 0.9);
 }

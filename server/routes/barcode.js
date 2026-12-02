@@ -17,6 +17,8 @@ import { decodeHeifFile, heifSharp } from '../lib/heif.js';
 import { naturalCompare, naturalSort, safeCodeName, scanDir, ScanCancelledError } from '../lib/barcode-split.js';
 import { suggestDateFolder } from '../lib/barcode-naming.js';
 import { applyAdjust, applyRaw, buildLuts, encode, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
+import { edgeFallback } from '../lib/edge-fallback.js';
+import { previewCacheFile, readPreview, writePreview } from '../preview-cache.js';
 
 const RASTER = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif']);
 /** sharp 自带 libheif 只有 AV1 解码，HEVC（iPhone 的 HEIC）必须走 WASM */
@@ -181,6 +183,9 @@ function assertFolder(input, label = '编码文件夹') {
  */
 async function listImageFilesDeep(dir) {
   const out = [];
+  // 产品夹里如果还套着「编码样子」的子目录，那是别人的产品（收集夹结构），
+  // 不能算进这一夹：否则 1:1 检查、编号、入库都会把两个编码的图混在一起。
+  const skipNestedCodes = CODE_DIR_RE.test(path.basename(dir));
   const walk = async (absDir, relDir) => {
     let entries;
     try {
@@ -192,6 +197,7 @@ async function listImageFilesDeep(dir) {
       if (e.name.startsWith('.')) continue;
       const rel = relDir ? `${relDir}/${e.name}` : e.name;
       if (e.isDirectory()) {
+        if (skipNestedCodes && CODE_DIR_RE.test(e.name)) continue;
         await walk(path.join(absDir, e.name), rel);
       } else if (e.isFile() && RASTER.has(path.extname(e.name).toLowerCase())) {
         out.push(rel);
@@ -269,8 +275,11 @@ const SKIP_SUBDIR_RE = /^(node_modules|@eadir|system volume information|\$recycl
  */
 const CODE_DIR_RE = /^\d{4,6}(?:-[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*)+$/;
 
-/** 递归数图片张数（只数不建对象）：产品文件夹里的图可能还按机位分了子目录 */
-async function countImagesDeep(dir) {
+/**
+ * 递归数图片张数（只数不建对象）：产品文件夹里的图可能还按机位分了子目录。
+ * skipNestedCodes：把「编码样子目录」当成别人的产品跳过去（收集夹里套着多个编码时用）。
+ */
+async function countImagesDeep(dir, { skipNestedCodes = false } = {}) {
   let n = 0;
   const walk = async (absDir) => {
     let entries;
@@ -282,7 +291,9 @@ async function countImagesDeep(dir) {
     for (const e of entries) {
       if (e.name.startsWith('.')) continue;
       if (e.isDirectory()) {
-        if (!SKIP_SUBDIR_RE.test(e.name)) await walk(path.join(absDir, e.name));
+        if (SKIP_SUBDIR_RE.test(e.name)) continue;
+        if (skipNestedCodes && CODE_DIR_RE.test(e.name)) continue;
+        await walk(path.join(absDir, e.name));
       } else if (e.isFile() && RASTER.has(path.extname(e.name).toLowerCase())) {
         n++;
       }
@@ -301,6 +312,11 @@ async function countImagesDeep(dir) {
  *   - 目录里直接有图片 → 它就是产品文件夹（子目录里的图算同一个产品，编号时会摊平）；
  *   - 目录名本身就是编码 → 同样按产品文件夹处理；
  *   - 否则继续往下钻（年 / 月 / 日期这些中间层）。
+ *
+ * 例外（曾经把 8 个编码并成 1 个产品的事故）：编码样子的目录里又套着编码样子的子目录时，
+ * 外层只是「当天的收集夹」——摄影师常把几个产品都丢进第一个产品的夹里。这时必须把里面的
+ * 编码夹当成各自的产品，不能像机位子目录那样吞并，否则 143 张图会全挂到最外层那个编码上。
+ *
  * 返回的 rel 是相对 dir 的路径（用 / 分隔），编号/入库/上传都按它拼绝对路径。
  */
 async function listSubfolders(dir, { maxDepth = 8 } = {}) {
@@ -325,8 +341,16 @@ async function listSubfolders(dir, { maxDepth = 8 } = {}) {
     }
     // 根目录自己永远不当作产品文件夹：用户选的是「包含若干产品文件夹」的父目录
     const base = relDir ? path.basename(relDir) : '';
+    const nestedCodeDirs = subdirs.filter((e) => CODE_DIR_RE.test(e.name));
     if (relDir && (direct > 0 || CODE_DIR_RE.test(base))) {
-      out.push({ name: base, rel: relDir, files: await countImagesDeep(absDir) });
+      // 里面还套着别的编码：只数属于自己这一层的图，子编码夹留给下面各自成组
+      const files = await countImagesDeep(absDir, { skipNestedCodes: nestedCodeDirs.length > 0 });
+      if (files > 0) out.push({ name: base, rel: relDir, files });
+      if (!nestedCodeDirs.length || depth >= maxDepth) return;
+      // 只往下钻「子编码夹」：机位子目录已经算进本产品的张数里了，再钻会重复计一个产品
+      for (const e of nestedCodeDirs) {
+        await walk(path.join(absDir, e.name), `${relDir}/${e.name}`, depth + 1);
+      }
       return;
     }
     if (depth >= maxDepth) return;
@@ -413,10 +437,14 @@ function parseMasks(input) {
     }
     if (points.length < 2) continue;
     const width = Number(m?.width);
+    // 每一笔可以带自己的颜色（自动填色按周围背景取到的）；不合法就当没给，回退全局填充色
+    const own = String(m?.color || '').trim();
+    const color = /^#[0-9a-f]{6}$/i.test(own) ? own.toLowerCase() : '';
     out.push({
       kind,
       points,
       width: Number.isFinite(width) ? Math.min(0.6, Math.max(0.001, width)) : 0.02,
+      ...(color ? { color } : {}),
     });
   }
   return out;
@@ -433,26 +461,29 @@ function masksToSvg(masks, geo) {
   for (const m of masks) {
     const pts = Array.isArray(m?.points) ? m.points : [];
     if (pts.length < 2) continue;
+    // 后画的盖住先画的：重涂同一块地方就是用新颜色重新填
+    const c = m.color || color;
     if (m.kind === 'brush') {
       // 线宽也按原图宽度归一化，换分辨率后粗细观感一致
       const sw = Math.max(1, Math.round((Number(m.width) || 0.02) * W));
       parts.push(
-        `<polyline points="${pts.map(px).join(' ')}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"/>`
+        `<polyline points="${pts.map(px).join(' ')}" fill="none" stroke="${c}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"/>`
       );
     } else {
-      parts.push(`<polygon points="${pts.map(px).join(' ')}" fill="${color}"/>`);
+      parts.push(`<polygon points="${pts.map(px).join(' ')}" fill="${c}"/>`);
     }
   }
   if (!parts.length) return '';
-  // 裁回原图范围：画笔在图片边缘会溢出半个线宽，不能盖到扩出来的补色上（与前端预览一致）
-  const clip = `<clipPath id="m"><rect x="${(-left).toFixed(2)}" y="${(-top).toFixed(2)}" width="${W}" height="${H}"/></clipPath>`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${cw}" height="${ch}"><defs>${clip}</defs><g clip-path="url(#m)">${parts.join('')}</g></svg>`;
+  // 不裁到原图范围：补色可以画在扩出来的区域上（比如延展后那段背景还是不对，想盖掉）。
+  // SVG 自身的画布范围就是输出图，超出的部分天然看不见。
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${cw}" height="${ch}">${parts.join('')}</svg>`;
 }
 
 /**
  * 构图（裁切 + 扩图 + 补色）一次做完，原地覆盖。
  *
- * 与 cropAndReplace 的区别：裁切框允许超出原图（扩图），超出的部分用纯色背景补齐；
+ * 与 cropAndReplace 的区别：裁切框允许超出原图（扩图），超出的部分由原图边缘像素延展
+ * （某条边被主体压住时退回这条边的背景色）；
  * 再叠一层蒙版补色（画笔/套索涂掉条码、胶带这类穿帮）。三者是同一个动作——
  * 用户眼里就是「把主体装进方框里」，不需要先裁再补再扩三步。
  */
@@ -478,21 +509,56 @@ async function composeAndReplace(abs, rect, color, masks, tag) {
   // 画布整体挪回可见范围：避免拖动时把整块内容拖到画布外，导出一张纯色图
   if (left > W || top > H || left + cw < 0 || top + chh < 0) throw new Error('裁切框跑到图片外面了');
 
-  const sx = Math.max(0, left);
-  const sy = Math.max(0, top);
-  const ex = Math.min(W, left + cw);
-  const ey = Math.min(H, top + chh);
-  const sw = ex - sx;
-  const sh = ey - sy;
+  // 扩图用「边缘延展」而不是纯色铺底：把最外一圈像素向外复制，
+  // 这样扩出来的区域和原图边缘的颜色、亮度、饱和度是连续的；
+  // 背景有渐变或暗角时，一块纯色一定会在接缝处露出色差。
+  const padL = Math.max(0, -left);
+  const padT = Math.max(0, -top);
+  const padR = Math.max(0, left + cw - W);
+  const padB = Math.max(0, top + chh - H);
 
   const layers = [];
-  if (sw > 0 && sh > 0) {
-    const piece = await sharp(raw.data, { raw: { width: W, height: H, channels: chn } })
-      .extract({ left: sx, top: sy, width: sw, height: sh })
+  let expanded = sharp(raw.data, { raw: { width: W, height: H, channels: chn } });
+  if (padL || padT || padR || padB) {
+    expanded = expanded.extend({ left: padL, top: padT, right: padR, bottom: padB, extendWith: 'copy' });
+  }
+  // 延展后的图上，原图左上角落在 (padL, padT)，画布左上角相对它是 (left, top)。
+  // 注意 sharp 的 extract 固定作用在输入图上（排在 extend 之前），所以延展和取样只能分两步：
+  // 先把延展结果落成 raw，再按画布范围取这一块
+  const grown = await expanded.raw().toBuffer({ resolveWithObject: true });
+  const piece = await sharp(grown.data, {
+    raw: { width: grown.info.width, height: grown.info.height, channels: grown.info.channels },
+  })
+    .extract({ left: left + padL, top: top + padT, width: cw, height: chh })
+    .png()
+    .toBuffer();
+  layers.push({ input: piece, left: 0, top: 0 });
+
+  // 贴边的主体不能延展，否则会被拉成一条条色带：
+  // 这条边离背景色太远的像素超过 12% 就整条退回纯色（用这条边的中位色）。
+  // 盖的是整条带（含两端的角），与前端预览保持同一套判定。
+  const addSolidSide = async (side, box) => {
+    if (box.width <= 0 || box.height <= 0) return; // 这条边没扩出去
+    const s = edgeFallback(raw.data, W, H, chn, side);
+    if (!s.solid) return;
+    const buf = await sharp({
+      create: { width: box.width, height: box.height, channels: 3, background: s.color },
+    })
       .png()
       .toBuffer();
-    layers.push({ input: piece, left: sx - left, top: sy - top });
+    layers.push({ input: buf, left: box.left, top: box.top });
+  };
+  if (padL > 0) await addSolidSide('l', { left: 0, top: 0, width: padL, height: chh });
+  if (padR > 0) {
+    const x = Math.max(0, Math.min(cw, W - left));
+    await addSolidSide('r', { left: x, top: 0, width: cw - x, height: chh });
   }
+  if (padT > 0) await addSolidSide('t', { left: 0, top: 0, width: cw, height: padT });
+  if (padB > 0) {
+    const y = Math.max(0, Math.min(chh, H - top));
+    await addSolidSide('b', { left: 0, top: y, width: cw, height: chh - y });
+  }
+
   const svg = masks.length ? masksToSvg(masks, { left, top, W, H, cw, ch: chh, color }) : '';
   if (svg) layers.push({ input: Buffer.from(svg), left: 0, top: 0 });
   if (!layers.length) throw new Error('裁切框完全在图片外');
@@ -848,6 +914,10 @@ export function register(app, ctx) {
 
       const dateFolderName = safeCodeName(req.body?.dateFolder) || date;
       const dateDir = path.join(root, dateFolderName);
+      // 落一条可追溯的日志：出过「8 个编码被写进同一层」的事故，事后要能对上当时用的目录和分组
+      console.log(
+        `[barcode] 创建文件夹 → ${dateDir}（源 ${dir}，${input.length} 组，入库=${importToLibrary ? '是' : '否'}）`
+      );
       await fsp.mkdir(dateDir, { recursive: true });
       // 从这一刻起盯着这个日期目录：用户去资源管理器改文件夹，页面要能收到通知
       notifyOnChange(dateDir);
@@ -1703,15 +1773,31 @@ export function register(app, ctx) {
       const maxRaw = Number.parseInt(String(req.query.max || ''), 10);
       const max = Number.isFinite(maxRaw) ? Math.min(3000, Math.max(64, maxRaw)) : 240;
 
+      let st;
+      try {
+        st = await fsp.stat(abs);
+      } catch {
+        return res.status(404).json({ error: '文件不存在' });
+      }
+
+      const quality = max > 480 ? 86 : 72;
+      const cacheFile = previewCacheFile(abs, st, max, quality);
+      res.set('Content-Type', 'image/jpeg');
+      // 大图预览不缓存：服务端升级后不能继续拿旧的 240px 缓存
+      res.set('Cache-Control', max > 480 ? 'private, no-store' : 'private, max-age=3600');
+
+      // 命中的话就是一次读文件：精调的缩略图条有几十张图，
+      // 全部走 sharp 解码会把 CPU 占满，大图永远排在队尾
+      const hit = await readPreview(cacheFile);
+      if (hit) return res.send(hit);
+
       try {
         const buf = await sharp(abs, { failOn: 'none' })
           .rotate()
           .resize(max, max, { fit: 'inside', withoutEnlargement: true })
-          .jpeg({ quality: max > 480 ? 86 : 72 })
+          .jpeg({ quality })
           .toBuffer();
-        res.set('Content-Type', 'image/jpeg');
-        // 大图预览不缓存：服务端升级后不能继续拿旧的 240px 缓存
-        res.set('Cache-Control', max > 480 ? 'private, no-store' : 'private, max-age=3600');
+        void writePreview(cacheFile, buf);
         res.send(buf);
       } catch {
         res.status(404).json({ error: '无法生成预览' });

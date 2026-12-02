@@ -6,7 +6,7 @@ import { autoToneFromPixels, autoWbFromPixels } from '../lib/auto-tone';
 import { ADJUST_DEFAULTS } from '../types';
 import { renderPixels } from '../lib/adjust';
 import AdjustPanel, { type AdjustPanelHandle, type WbSample } from './AdjustPanel';
-import Histogram from './Histogram';
+import Histogram, { type Sample, sampleFromImage } from './Histogram';
 import { IconClose } from './Icons';
 import { api } from '../api';
 import i18n from '../i18n';
@@ -28,6 +28,12 @@ export interface FilmstripItem {
 export interface ColorRoomProps {
   /** 预览用的原图地址（同源，吸管与直方图都要读像素） */
   src: string;
+  /**
+   * 同一张图的低清版本（如 240px 缩略图）。
+   * 大图要现解原图，几秒钟是常态；先垫一张低清底图，用户立刻能看到颜色，
+   * 不至于对着黑屏以为卡死。不传就只有大图。
+   */
+  srcLow?: string;
   title: string;
   meta?: string;
   /** 顶部标签，例如「批量 · 已选 12 张」 */
@@ -103,6 +109,7 @@ const KEY_GROUPS: { title: Bi; items: [string, Bi][] }[] = [
  */
 export default function ColorRoom({
   src,
+  srcLow,
   title,
   meta,
   badge,
@@ -122,6 +129,10 @@ export default function ColorRoom({
   const [point, setPoint] = useState<{ nx: number; ny: number; hex: string } | null>(null);
   const [zoom, setZoom] = useState(1);
   const [showRaw, setShowRaw] = useState(false);
+  /** 大图是否已加载完：没加载完先垫低清底图，别让用户对着黑屏等 */
+  const [bigReady, setBigReady] = useState(false);
+  /** 大图解码出的 240px 取样，直接喂直方图，省掉再拉一遍同一张 1600px（no-store） */
+  const [pixelSample, setPixelSample] = useState<Sample | null>(null);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -376,9 +387,11 @@ export default function ColorRoom({
     if (!showRaw) renderPreview();
   }, [showRaw]);
 
-  // 换图（批量缩略图切换）时清掉上一张的取样点与放大镜
+  // 换图（批量缩略图切换）时清掉上一张的取样点、放大镜、底图与直方图取样
   useEffect(() => {
     setPoint(null);
+    setBigReady(false);
+    setPixelSample(null);
     hideLoupe();
   }, [src]);
 
@@ -387,6 +400,28 @@ export default function ColorRoom({
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  /**
+   * 预取前后两张的大图。
+   *
+   * 批量调色实际用法是「下一张、下一张」按着走，每按一次都要现解一次原图；
+   * 当前这张加载完之后（bigReady）再延迟一会儿把邻张拉下来，既不会跟当前这张
+   * 抢服务端解码，翻页时又基本是秒开。
+   */
+  useEffect(() => {
+    if (!bigReady || !filmstrip || filmstrip.length < 2) return;
+    const i = filmstrip.findIndex((f) => f.id === activeFilmId);
+    if (i < 0) return;
+    const timer = window.setTimeout(() => {
+      for (const item of [filmstrip[i + 1], filmstrip[i - 1]]) {
+        if (!item?.src) continue;
+        const im = new Image();
+        im.decoding = 'async';
+        im.src = item.src;
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [bigReady, activeFilmId, filmstrip]);
 
   const resetView = () => {
     zoomRef.current = 1;
@@ -803,14 +838,20 @@ export default function ColorRoom({
           onDoubleClick={resetView}
           style={{ cursor: picking ? 'crosshair' : zoom > 1.001 ? 'grab' : 'default' }}
         >
+          {srcLow && !bigReady && (
+            /* 低清底图：大图还在现解原图时先给个颜色参考 */
+            <img className="cr-lowbg" src={srcLow} alt="" aria-hidden="true" draggable={false} />
+          )}
           <img
             ref={imgRef}
             src={src}
             alt={title}
             className="cr-img"
             draggable={false}
-            onLoad={() => {
+            onLoad={(e) => {
               baseRef.current = null;
+              setBigReady(true);
+              setPixelSample(sampleFromImage(e.currentTarget));
               renderPreview();
               placeMark();
             }}
@@ -873,7 +914,7 @@ export default function ColorRoom({
 
         <aside className="cr-side">
           <div className="cr-hist-wrap">
-            <Histogram src={src} params={value} />
+            <Histogram params={value} sample={pixelSample} />
             <div className="cr-hist-legend">
               <span style={{ color: '#ff6b6b' }}>R</span>
               <span style={{ color: '#4ade80' }}>G</span>

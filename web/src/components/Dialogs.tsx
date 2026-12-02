@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { formatSize } from '../api';
 import type { HardwareFeature, HardwareInfo } from '../types';
 import i18n from '../i18n';
@@ -29,12 +30,37 @@ interface DialogReq {
   /** 硬件门槛提示：不达标的功能 + 本机硬件 */
   feature?: HardwareFeature;
   hardware?: HardwareInfo;
+  /**
+   * false = 只能显式点按钮，点遮罩/按 Esc 都不关。
+   * 「丢弃改动确认」必须用它：误点一下外面就把框关了，用户还以为「点了关闭没反应」。
+   */
+  dismissible?: boolean;
   // 三种对话框的返回类型不同（string|null / boolean），由调用方各自的 Promise 决定
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   resolve: (v: any) => void;
 }
 
-let pushDialog: ((r: DialogReq) => void) | null = null;
+/**
+ * 注册状态必须挂在 globalThis 上。
+ *
+ * Vite HMR 会把同一个模块同时加载成 /Dialogs.tsx 和 /Dialogs.tsx?t=<时间戳> 两份实例。
+ * 以前 pushDialog / appDialogOpen 是模块级变量，两份实例各持一份：
+ * DialogHost 注册在 A，调用方却从 B 拿到 null，confirmDialog 直接 resolve(false)，
+ * 用户看到的就是「点关闭没反应，要点很多次才偶然弹出一个框」。
+ */
+interface DialogGlobal {
+  __tukuDialogs?: { push: ((r: DialogReq) => void) | null; open: boolean };
+}
+const dg = globalThis as typeof globalThis & DialogGlobal;
+function dialogState() {
+  if (!dg.__tukuDialogs) dg.__tukuDialogs = { push: null, open: false };
+  return dg.__tukuDialogs;
+}
+
+/** 有应用级对话框（prompt / confirm / 硬件门槛）开着 */
+export function isAppDialogOpen(): boolean {
+  return dialogState().open;
+}
 
 /** 输入对话框：确认返回输入值（trim 后，可为空串），取消/Esc 返回 null */
 export function promptDialog(
@@ -44,15 +70,25 @@ export function promptDialog(
   opts: { password?: boolean; hint?: string } = {}
 ): Promise<string | null> {
   return new Promise((resolve) => {
-    if (pushDialog) pushDialog({ kind: 'prompt', title, value, placeholder, ...opts, resolve });
+    if (dialogState().push) dialogState().push?.({ kind: 'prompt', title, value, placeholder, ...opts, resolve });
     else resolve(null);
   });
 }
 
 /** 确认对话框：确认返回 true，取消/Esc 返回 false；detail 用于列出「具体是哪几个」 */
-export function confirmDialog(title: string, opts: { detail?: string } = {}): Promise<boolean> {
+export function confirmDialog(
+  title: string,
+  opts: { detail?: string; dismissible?: boolean } = {}
+): Promise<boolean> {
   return new Promise((resolve) => {
-    if (pushDialog) pushDialog({ kind: 'confirm', title, value: '', placeholder: '', ...opts, resolve });
+    /*
+     * 这里**不能**用 dialogState().open 做短路。
+     * open 是全局状态，一旦因为「push 指向已卸载的 DialogHost」而被错置成 true
+     * （setReq 落在死组件上是 no-op，框根本没渲染），这个短路会让之后每一次确认
+     * 都直接 resolve(false) —— 弹窗彻底打不开，且没有任何报错。
+     * 叠框由对话框自己的全屏遮罩挡点击 + 调用方 useDiscardGuard 的 pendingRef 兜底。
+     */
+    if (dialogState().push) dialogState().push?.({ kind: 'confirm', title, value: '', placeholder: '', ...opts, resolve });
     else resolve(false);
   });
 }
@@ -65,8 +101,8 @@ export function confirmDialog(title: string, opts: { detail?: string } = {}): Pr
  */
 export function hardwareGate(feature: HardwareFeature, hardware: HardwareInfo): Promise<boolean> {
   return new Promise((resolve) => {
-    if (pushDialog) {
-      pushDialog({ kind: 'hardware', title: feature.label, value: '', placeholder: '', feature, hardware, resolve });
+    if (dialogState().push) {
+      dialogState().push?.({ kind: 'hardware', title: feature.label, value: '', placeholder: '', feature, hardware, resolve });
     } else {
       resolve(false);
     }
@@ -77,15 +113,77 @@ export default function DialogHost() {
   const [req, setReq] = useState<DialogReq | null>(null);
   const [val, setVal] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
+  /**
+   * 当前请求始终以 ref 为准：
+   * - 事件回调里读它，避免同一帧里连开两个框时读到旧 state；
+   * - 卸载时可以拿它把未决 Promise 结掉，不能让调用方永远 await（守卫会一直卡住）。
+   */
+  const reqRef = useRef<DialogReq | null>(null);
+  reqRef.current = req;
+
+  /**
+   * 「有没有对话框开着」由 req 派生，任何关闭路径都不会漏复位。
+   * 状态本身挂在 globalThis 上，HMR 产生多份模块实例时也不会分裂。
+   */
+  useEffect(() => {
+    dialogState().open = !!req;
+  }, [req]);
 
   useEffect(() => {
-    pushDialog = (r) => {
+    dialogState().push = (r) => {
+      /*
+       * 已经有框开着时又被 push 了一个：先把旧请求按「取消」结掉。
+       * 否则旧 Promise 永远不会 resolve，调用方的 await 会一直挂着（例如守卫的
+       * pendingRef 再也复位不了，之后点关闭全部静默失效）。
+       */
+      const prev = reqRef.current;
+      if (prev && prev !== r) prev.resolve(prev.kind === 'prompt' ? null : false);
+      reqRef.current = r;
       setReq(r);
       setVal(r.value);
     };
     return () => {
-      pushDialog = null;
+      dialogState().push = null;
+      dialogState().open = false;
+      /*
+       * 卸载时把还在等的请求结掉（按取消处理，绝不替用户做「退出」决定）。
+       * 典型场景：宿主被 HMR / 错误边界换掉，请求已经 push 进来但框不会再渲染；
+       * 不结掉的话守卫会一直以为「已经弹过、等用户点」，关闭按钮从此毫无反应。
+       */
+      const cur = reqRef.current;
+      reqRef.current = null;
+      if (cur) cur.resolve(cur.kind === 'prompt' ? null : false);
     };
+  }, []);
+
+  /**
+   * Esc 归对话框处理，窗口级捕获：
+   * 一是焦点不一定在遮罩上（输入框、按钮都可能），二是全屏工作台也挂了 Esc，
+   * 不在这里先吃掉的话，底下那层会把 Esc 当「关掉我」。
+   */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const cur = reqRef.current;
+      if (!cur || e.key !== 'Escape') return;
+      e.stopPropagation();
+      /**
+       * 还要 stopImmediatePropagation：全屏工作台（裁切台/灯箱）也在 window 的捕获阶段挂 Esc，
+       * stopPropagation 只管「别再往下传」，管不住同一个 window 上的兄弟监听器 —— 少了这一句，
+       * 一次 Esc 会既关掉对话框、又把底下那层一起关掉。
+       * 这里注册得更早（App 根节点先挂载），所以能稳定抢在它们前面。
+       */
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      // 丢弃确认这类框：Esc 不能把它悄悄关掉（误按一次就等于「没确认就退出了」），
+      // 但事件仍要吃掉，不能让底下全屏工作台把它当成「关掉我」。
+      if (cur.dismissible === false) return;
+      reqRef.current = null;
+      dialogState().open = false;
+      cur.resolve(cur.kind === 'prompt' ? null : false);
+      setReq(null);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, []);
 
   useEffect(() => {
@@ -98,7 +196,13 @@ export default function DialogHost() {
   if (!req) return null;
 
   const close = (v: string | boolean | null) => {
-    req.resolve(v);
+    // 同一次点击可能同时走到按钮和遮罩（例如按钮上按 Enter 后浏览器又补发 click）：
+    // 以第一次为准，别重复 resolve。
+    const cur = reqRef.current;
+    if (!cur) return;
+    reqRef.current = null;
+    dialogState().open = false;
+    cur.resolve(v);
     setReq(null);
   };
 
@@ -114,18 +218,46 @@ export default function DialogHost() {
 
   const gpuNames = (hw?.gpu?.devices || []).map((d) => (d.vramMB ? `${d.name}（${fmtMB(d.vramMB)}）` : d.name));
 
-  return (
+  /*
+   * 必须挂到 body 上，并且层级要压过所有 AppDialogs 里的浮层。
+   *
+   * .app 是 position:relative + z-index:1（自成层叠上下文）；批量裁切台 / 调色台 /
+   * 图像工具箱这些全屏工作台是 createPortal 到 body 的（z-index 130+）。
+   * 只把这里写成 1500 且留在 .app 里没用 —— 它被 .app 那层上下文封住，整框会藏在
+   * 工作台背后：用户点关闭看不到框，继续点又被守卫的 pendingRef 挡住，表现为
+   * 「要点很多次，弹窗才偶然出来」。
+   *
+   * AppDialogs 现在已移到 .app 外面，堆叠查看器（z-index 9000）等也成了同级元素，
+   * 所以这里取 9500：高于普通浮层，仍低于强制更新（9999）/ 服务重启（9998）——
+   * 那两种本来就该接管整个界面，不该被确认框压住。
+   */
+  const DIALOG_Z = 9500;
+  return createPortal(
     <div
       className="modal-backdrop"
-      onClick={() => close(dismiss)}
+      style={{ zIndex: DIALOG_Z }}
+      onClick={() => {
+        // 丢弃改动确认（dismissible:false）只能走显式按钮，点遮罩不算数
+        if (req.dismissible === false) return;
+        close(dismiss);
+      }}
       onKeyDown={(e) => {
-        if (e.key === 'Escape') close(dismiss);
-        // 硬件门槛不用回车做「仍然继续」：那是用户不想要的默认动作
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          if (isHardware) close(dismiss);
-          else close(isPrompt ? val.trim() : true);
+        if (e.key === 'Escape' && req.dismissible !== false) {
+          e.stopPropagation();
+          close(dismiss);
+          return;
         }
+        // 硬件门槛不用回车做「仍然继续」：那是用户不想要的默认动作
+        if (e.key !== 'Enter') return;
+        /*
+         * 焦点在按钮上时交给浏览器默认行为：按 Enter 就是按当前按钮。
+         * 否则先被这里当成「确定」结掉，按钮自己的 click 再落到已卸载的节点上 ——
+         * 用户明明选的是「取消」，结果却退出了。
+         */
+        if ((e.target as HTMLElement | null)?.tagName === 'BUTTON') return;
+        e.preventDefault();
+        if (isHardware) close(dismiss);
+        else close(isPrompt ? val.trim() : true);
       }}
     >
       <div
@@ -234,6 +366,7 @@ export default function DialogHost() {
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

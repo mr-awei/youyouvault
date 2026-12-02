@@ -88,7 +88,7 @@ export default function OmsLoginDialog({ onClose, onToast }: Props) {
     !!licensePhone && !!username.trim() && licensePhone.replace(/\D/g, '') !== username.replace(/\D/g, '');
 
   return createPortal(
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>登录 / 激活授权</b>

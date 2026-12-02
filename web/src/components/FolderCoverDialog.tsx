@@ -51,12 +51,25 @@ export default function FolderCoverDialog({ folder, onClose, onSaved, onToast }:
 
   const currentId = folder.cover?.imageId || null;
 
+  /** 设置封面的请求还没回来就关窗，onSaved 没人接、侧栏那棵树不会刷新；拦一下但要说明白 */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在设置封面，等这一轮跑完再关（关掉侧栏不会刷新）', 'info');
+      return;
+    }
+    onClose();
+  };
+
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 720 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>「{folder.name}」的封面</b>
-          <button className="btn ghost sm" onClick={onClose} title={i18n.t('kb15d9127')}>
+          <button
+            className="btn ghost sm"
+            onClick={requestClose}
+            title={busy ? '正在设置封面，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+          >
             <IconClose />
           </button>
         </div>
@@ -98,7 +111,7 @@ export default function FolderCoverDialog({ folder, onClose, onSaved, onToast }:
             {i18n.t('k93ed17ac')}
           </button>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={onClose} disabled={busy}>
+            <button className="btn" onClick={requestClose}>
               {i18n.t('k625fb26b')}
             </button>
           </div>

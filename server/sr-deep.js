@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import sharp from 'sharp';
 import { MODEL_CACHE_DIR } from './config.js';
-import { withDevicePreference } from './lib/onnx-device.js';
+import { FORM, withDevicePreference } from './lib/onnx-device.js';
 
 /**
  * 懒加载 @huggingface/transformers。
@@ -216,7 +216,8 @@ export async function loadSrModel(modelId) {
             }
           },
         }),
-      `Swin2SR ${model.repo}`
+      `Swin2SR ${model.repo}`,
+      { form: FORM.float }
     );
     pipes.set(model.repo, pipe);
     state.message = '已就绪';

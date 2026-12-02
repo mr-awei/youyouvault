@@ -98,7 +98,7 @@ export default function LibraryLockDialog({
   // backdrop-filter（会把自己变成 fixed 后代的包含块）且 overflow-x:hidden，
   // 不 portal 出去时 fixed 遮罩只能铺满侧栏，输入框被侧栏右缘裁掉半截。
   return createPortal(
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ width: 400 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>{title}</b>

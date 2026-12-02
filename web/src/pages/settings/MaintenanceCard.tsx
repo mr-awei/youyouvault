@@ -52,6 +52,46 @@ async function cleanRowOrphansFlow(
   return r.removed;
 }
 
+/** 存储目录名称：key 与服务端 storageTargets() 的清单一一对应 */
+function storageLabel(key: string): string {
+  switch (key) {
+    case 'images':
+      return i18n.t('k173567e5');
+    case 'thumbs':
+      return i18n.t('kee5dd197');
+    case 'trash':
+      return i18n.t('k2896bd79');
+    case 'models':
+      return i18n.t('k60522778');
+    case 'backups':
+      return i18n.t('k47080e3a');
+    case 'installer':
+      return i18n.t('k3133a1a3');
+    case 'vectors':
+      return i18n.t('k5fd411c0');
+    case 'logs':
+      return i18n.t('k284a98fa');
+    default:
+      return key;
+  }
+}
+
+/** 清理前的说明：讲清「删什么、留什么」，别让用户点完才发现版本历史没了 */
+function storageCleanDetail(key: string): string {
+  switch (key) {
+    case 'backups':
+      return i18n.t('kf9c9b72c');
+    case 'installer':
+      return i18n.t('ke43e913d');
+    case 'vectors':
+      return i18n.t('kffa58766');
+    case 'logs':
+      return i18n.t('kbd2aa138');
+    default:
+      return '';
+  }
+}
+
 /**
  * 「维护工具」卡片：
  * 缩略图坏了、库里堆了孤儿文件、DB 涨到几个 G —— 以前只能删库重来，
@@ -59,6 +99,8 @@ async function cleanRowOrphansFlow(
  */
 export default function MaintenanceCard({ onLibraryChanged, onToast }: Props) {
   const [status, setStatus] = useState<Status | null>(null);
+  /** 各处目录体积（服务端 60s 缓存）：用户报「盘满了」时能一眼看出是谁占的 */
+  const [storage, setStorage] = useState<Awaited<ReturnType<typeof api.maintenanceStorage>>['items'] | null>(null);
   /** 实时性能快照：4s 轮询一次，够看出「现在是在加速还是在降档」，又不至于自己变成负担 */
   const [perf, setPerf] = useState<Awaited<ReturnType<typeof api.perf>> | null>(null);
   /** 软件完整性：文件被安全软件隔离时看这里（缺失/损坏清单 + 一键修复） */
@@ -97,6 +139,10 @@ export default function MaintenanceCard({ onLibraryChanged, onToast }: Props) {
     api.missingFiles().then(setMissing).catch(quiet);
     api.clipStatus().then(setClip).catch(quiet);
     api.dinoStatus().then(setDino).catch(quiet);
+    api
+      .maintenanceStorage()
+      .then((r) => setStorage(r.items))
+      .catch(quiet);
   }, [onToast]);
 
   useEffect(() => {
@@ -246,6 +292,19 @@ export default function MaintenanceCard({ onLibraryChanged, onToast }: Props) {
     run('vacuum', async () => {
       const r = await api.maintenanceVacuum();
       onToast(i18n.t('k3d96f872', { p0: r.integrity, p1: fmtBytes(r.saved) }));
+    });
+
+  /** 目录清理：key 由服务端白名单校验，这里只负责确认与回报 */
+  const cleanStorage = (item: { key: string; bytes: number }) =>
+    run(`storage-${item.key}`, async () => {
+      const detail = storageCleanDetail(item.key);
+      const ok = await confirmDialog(
+        i18n.t('k7b2e9d97', { p0: storageLabel(item.key), p1: fmtBytes(item.bytes) }),
+        detail ? { detail } : {},
+      );
+      if (!ok) return;
+      const r = await api.maintenanceCleanStorage(item.key);
+      onToast(i18n.t('kf6c04c83', { p0: fmtBytes(r.freed), p1: r.removed }));
     });
 
   const rescan = () =>
@@ -501,6 +560,38 @@ export default function MaintenanceCard({ onLibraryChanged, onToast }: Props) {
           {busy === 'rows' ? i18n.t('ka90a56f3') : i18n.t('k6276bdcd')}
         </button>
       </div>
+
+      {/* 磁盘占用明细：用户说「C 盘满了」时先看这里，能清的直接清 */}
+      {!!storage?.length && (
+        <div className="maint-missing">
+          <div style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.9 }}>
+            <b style={{ color: 'var(--text)' }}>{i18n.t('kb9d0f24c')}</b>
+            {i18n.t('kbc57b9e1')}
+          </div>
+          <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {storage.map((it) => (
+              <div
+                key={it.key}
+                style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12.5, flexWrap: 'wrap' }}
+              >
+                <span style={{ minWidth: 104 }}>{storageLabel(it.key)}</span>
+                <span className="hint" style={{ flex: 1, minWidth: 160 }} title={it.path}>
+                  {fmtBytes(it.bytes)} · {i18n.t('kb74271ec', { p0: it.files })}
+                </span>
+                {it.cleanable && (
+                  <button
+                    className="btn sm ghost"
+                    disabled={!!busy || (!it.bytes && !it.files)}
+                    onClick={() => void cleanStorage(it)}
+                  >
+                    {busy === `storage-${it.key}` ? i18n.t('ke8ddca9d') : i18n.t('ke47bb1cd')}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="maint-missing">
         <div style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.9 }}>

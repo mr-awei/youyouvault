@@ -10,18 +10,23 @@ interface Bins {
   luma: Uint32Array;
 }
 
-interface Sample {
+export interface Sample {
   data: Uint8ClampedArray;
   w: number;
   h: number;
 }
 
 interface Props {
-  /** 预览图地址（同源，才能读像素） */
-  src: string;
+  /** 预览图地址（同源，才能读像素）；给了 sample 时可以不传 */
+  src?: string;
   /** 当前调色参数：直方图显示的是「调色后」的分布 */
   params: AdjustParams;
   height?: number;
+  /**
+   * 调用方已经解码好的取样（例如调色台的主角大图）。
+   * 传了就不再去网络拉一遍 src：大图是 no-store，重复拉等于让服务端再解一次原图。
+   */
+  sample?: Sample | null;
 }
 
 /** 原图缩到 240px 宽取样（够准且不占内存） */
@@ -37,6 +42,11 @@ function sampleImage(img: HTMLImageElement): Sample | null {
   ctx.drawImage(img, 0, 0, cw, ch);
   const imgData = ctx.getImageData(0, 0, cw, ch);
   return { data: imgData.data, w: cw, h: ch };
+}
+
+/** 给外部复用：从已加载的 <img> 取 240px 取样（调色台主角大图就是这么拿的） */
+export function sampleFromImage(img: HTMLImageElement): Sample | null {
+  return sampleImage(img);
 }
 
 /** 统计调色后的分布 */
@@ -62,14 +72,16 @@ function buildBins(data: Uint8ClampedArray): Bins {
  * RGB 直方图：红/绿/蓝三通道叠加 + 亮度底衬。
  * 直接跑与后端同一套像素管线，所以色相/饱和度这类非 LUT 调整也能反映出来。
  */
-export default function Histogram({ src, params, height = 96 }: Props) {
-  const [sample, setSample] = useState<Sample | null>(null);
+export default function Histogram({ src, params, height = 96, sample: givenSample }: Props) {
+  const [loaded, setLoaded] = useState<Sample | null>(null);
   const [error, setError] = useState('');
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     let dead = false;
-    setSample(null);
+    // 调用方已经解好了（调色台大图）：不再自己拉一遍
+    if (givenSample) return;
+    setLoaded(null);
     setError('');
     if (!src) return;
     const img = new Image();
@@ -77,7 +89,7 @@ export default function Histogram({ src, params, height = 96 }: Props) {
     img.onload = () => {
       if (dead) return;
       const s = sampleImage(img);
-      if (s) setSample(s);
+      if (s) setLoaded(s);
       else setError(i18n.t('k0614a5e7'));
     };
     img.onerror = () => {
@@ -87,14 +99,16 @@ export default function Histogram({ src, params, height = 96 }: Props) {
     return () => {
       dead = true;
     };
-  }, [src]);
+  }, [src, givenSample]);
+
+  const active = givenSample || loaded;
 
   const bins = useMemo(() => {
-    if (!sample) return null;
-    const data = new Uint8ClampedArray(sample.data);
+    if (!active) return null;
+    const data = new Uint8ClampedArray(active.data);
     renderPixels(data, 4, params);
     return buildBins(data);
-  }, [sample, params]);
+  }, [active, params]);
 
   useEffect(() => {
     const cv = canvasRef.current;

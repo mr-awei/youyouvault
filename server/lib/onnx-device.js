@@ -32,12 +32,22 @@ import {
   writeDeviceState,
   writeGpuProbe,
 } from './device-state.js';
+import { FORM, loadGpuDevices, planDevice } from './device-policy.js';
+
+// 调用方（clip / dino / sr-deep / onnx-superres）只需要知道形态，不必再各自 import 决策模块
+export { FORM };
 
 let gpuDisabled = false; // 本进程内已经确认显卡后端用不了
 let backend = null; // 'directml' | 'cuda' | 'cpu'，成功建过一次会话后才知道
 /** 非空表示「这台机器上显卡后端被判定不可用」，值是给人看的原因 */
 let blockedReason = '';
 let stateResolved = false;
+/**
+ * 最近一次「这个模型为什么用 CPU / 显卡」的决策。
+ * 用户问「说好的显卡加速呢」时，界面要能直接答上来，而不是只有一句「优先显卡」。
+ * @type {{ device: 'cpu' | 'auto', code: string, reason: string, form: string, label: string, at: string } | null}
+ */
+let lastPlan = null;
 const userRoot = defaultUserRoot();
 
 /**
@@ -56,7 +66,9 @@ function resolvePersistedState() {
     // 上次死在「正试显卡」这一步。原生崩溃 catch 不到，只能靠这张纸条。
     // 注意别在这里调用 markBroken：它会把 version 写成当前版本，等于每次升级
     // 都把「崩溃过」这件事忘掉，而这次崩溃跟版本无关。
-    blockedReason = '上次尝试显卡后端时进程未正常结束（原生崩溃或被强杀）';
+    // 纸条里有 label 就带上：同机不同模型踩的雷不一样，只说「崩过」等于没说。
+    const stage = st && typeof st.label === 'string' && st.label ? `，卡在「${st.label}」` : '';
+    blockedReason = `上次尝试显卡后端时进程未正常结束（原生崩溃或被强杀）${stage}`;
     gpuDisabled = true;
     writeDeviceState(userRoot, {
       gpuDisabled: true,
@@ -118,6 +130,24 @@ export function gpuCandidate() {
   return false;
 }
 
+/**
+ * 这个模型该走哪条路（异步：只有读显卡清单这一步要等，结果按模型形态复用）。
+ * @param {string} form FORM 之一
+ * @param {string} label 日志/界面用的模型名
+ */
+async function decideFor(form, label) {
+  const plan = planDevice({
+    form,
+    gpus: await loadGpuDevices(),
+    gpuAvailable: gpuCandidate(),
+    blockedReason,
+    forcedOff: gpuForcedOff(),
+  });
+  lastPlan = { ...plan, form, label: label || '模型', at: new Date().toISOString() };
+  if (plan.device === 'cpu') console.info(`[gpu] ${label || '模型'} 走 CPU：${plan.reason}`);
+  return plan;
+}
+
 /** 给 transformers.js 的 device：'auto' 会按 dml/cuda → cpu 的顺序挑 */
 export function preferredDevice() {
   return gpuCandidate() ? 'auto' : 'cpu';
@@ -157,11 +187,15 @@ export function gpuStatus() {
     blockedReason,
     /** 结论落在哪个文件，方便用户手动恢复 */
     stateFile: blockedReason ? statePath(userRoot) : '',
-    note: candidate
-      ? `${fallbackLabel()} 优先，失败自动回退 CPU`
-      : blockedReason
-        ? `已禁用显卡后端：${blockedReason}`
-        : '该平台没有可用的 GPU 执行器，走 CPU',
+    /** 最近一次设备决策（哪个模型、为什么用 CPU/显卡） */
+    plan: lastPlan,
+    note: lastPlan
+      ? lastPlan.reason
+      : candidate
+        ? `${fallbackLabel()} 优先，失败自动回退 CPU`
+        : blockedReason
+          ? `已禁用显卡后端：${blockedReason}`
+          : '该平台没有可用的 GPU 执行器，走 CPU',
   };
 }
 
@@ -170,11 +204,13 @@ export function gpuStatus() {
  * @param {{ InferenceSession: { create: (f: string, o?: any) => Promise<any> } }} ort
  * @param {string} file 模型文件
  * @param {string} [label] 日志用标签
+ * @param {{ form?: string }} [opts] form = 模型形态（量化/浮点），默认浮点
  */
-export async function createOrtSession(ort, file, label = '') {
-  if (gpuCandidate()) {
+export async function createOrtSession(ort, file, label = '', opts = {}) {
+  const plan = await decideFor(opts.form || FORM.float, label);
+  if (plan.device === 'auto' && gpuCandidate()) {
     console.info(`[gpu] 正在用${fallbackLabel()}建会话${label ? `（${label}）` : ''}；若这行之后进程直接消失，就是显卡后端原生崩溃`);
-    writeGpuProbe(userRoot);
+    writeGpuProbe(userRoot, { label: label || '未知模型' });
     try {
       const session = await ort.InferenceSession.create(file, { executionProviders: ortProviders() });
       noteBackend(process.platform === 'win32' ? 'directml' : 'cuda');
@@ -195,12 +231,14 @@ export async function createOrtSession(ort, file, label = '') {
  * @template T
  * @param {(device: string) => Promise<T>} create
  * @param {string} [label]
+ * @param {{ form?: string }} [opts] form = 模型形态（量化/浮点），默认浮点
  * @returns {Promise<T>}
  */
-export async function withDevicePreference(create, label = '') {
-  if (gpuCandidate()) {
+export async function withDevicePreference(create, label = '', opts = {}) {
+  const plan = await decideFor(opts.form || FORM.float, label);
+  if (plan.device === 'auto' && gpuCandidate()) {
     console.info(`[gpu] 正在用${fallbackLabel()}加载模型${label ? `（${label}）` : ''}；若这行之后进程直接消失，就是显卡后端原生崩溃`);
-    writeGpuProbe(userRoot);
+    writeGpuProbe(userRoot, { label: label || '未知模型' });
     try {
       const out = await create(preferredDevice());
       noteBackend(process.platform === 'win32' ? 'directml' : 'cuda');

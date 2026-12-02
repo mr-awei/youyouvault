@@ -40,7 +40,7 @@ export const DEVICE_STATE_FILE = 'device-state.json';
 /**
  * 盘上那张小纸条的形状。
  * `probing` 表示「进程正在试显卡」，其余字段是「试完的结论」。
- * @typedef {{ gpuDisabled?: boolean, probing?: boolean, reason?: string, at?: string, code?: number, version?: string }} DeviceState
+ * @typedef {{ gpuDisabled?: boolean, probing?: boolean, reason?: string, at?: string, code?: number, version?: string, label?: string }} DeviceState
  */
 
 /** 原生崩溃码 → 人话。都是 NTSTATUS 的 0xC0000xxx 段 */
@@ -150,10 +150,19 @@ export function clearDeviceState(userRoot) {
  * 记录「正在尝试显卡」。
  * 这张小纸条的唯一用途：进程若在建会话阶段原生崩溃，JS 层没有任何机会收尾，
  * 下次启动看到它还在，就知道该走 CPU 了。
+ *
+ * extra 里带上 label（正在加载哪个模型）：崩溃现场只剩这张纸条，
+ * 不写清楚下次启动只能干说「崩过」，没法判断是 CLIP、DINOv2 还是超分踩的雷。
  * @param {string} userRoot
+ * @param {Record<string, unknown>} [extra]
  */
-export function writeGpuProbe(userRoot) {
-  return writeDeviceState(userRoot, { probing: true, at: new Date().toISOString(), version: appVersion() });
+export function writeGpuProbe(userRoot, extra = {}) {
+  return writeDeviceState(userRoot, {
+    probing: true,
+    at: new Date().toISOString(),
+    version: appVersion(),
+    ...extra,
+  });
 }
 
 /** 显卡会话建成（或已明确失败）后撤掉纸条；其余字段保留 */

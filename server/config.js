@@ -24,13 +24,28 @@ export const APP_ROOT = process.env.TUKU_APP_ROOT || path.resolve(__dirname, '..
  * 才会启动事件循环，那样会死锁（进程活着但无窗口、无端口、无子进程）。
  */
 export const IS_PACKAGED = process.env.TUKU_PACKAGED === '1';
-const USER_ROOT = process.env.TUKU_USER_DATA || APP_ROOT;
+/**
+ * 可写根目录：打包后是 %APPDATA%/图库，开发时是项目根。
+ * 导出它是为了让维护面板能统计「主进程写的日志」这类不在 data/ 下的目录
+ * （electron/logger.js 固定落在 <USER_DATA>/logs）。
+ */
+export const USER_ROOT = process.env.TUKU_USER_DATA || APP_ROOT;
 
 export const DATA_DIR = path.join(USER_ROOT, 'data');
 export const STORAGE_DIR = path.join(USER_ROOT, 'storage');
 export const IMAGE_DIR = path.join(STORAGE_DIR, 'images');
 export const THUMB_DIR = path.join(STORAGE_DIR, 'thumbs');
 export const TRASH_DIR = path.join(STORAGE_DIR, 'trash');
+/**
+ * 下面三个目录原先各自在模块里拼路径，维护面板要统计/清理它们就得跟着改两处。
+ * 统一收敛到这里，谁用谁 import，避免「面板少统计一个目录」这类静默偏差。
+ */
+/** 编辑撤销 / 版本备份的原文件副本（server/lib/undo.js） */
+export const EDIT_BACKUP_DIR = path.join(DATA_DIR, 'edit-backups');
+/** 运行时组件安装器下载缓存（server/lib/runtime-check.js），装完即可删 */
+export const INSTALLER_CACHE_DIR = path.join(DATA_DIR, '.installer-cache');
+/** 主进程运行日志（electron/logger.js 固定写在 <USER_DATA>/logs） */
+export const LOG_DIR = path.join(USER_ROOT, 'logs');
 /** 内置前端产物（随安装包，只读） */
 export const WEB_DIST = path.join(APP_ROOT, 'dist', 'web');
 /**

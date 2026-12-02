@@ -44,6 +44,18 @@ export default function ShareLinkDialog({
   const [qr, setQr] = useState('');
   const [busy, setBusy] = useState(false);
 
+  /**
+   * 生成链接的请求还在跑就关窗，新链接已经建出来了但你看不到（qr / 列表都没刷）。
+   * 以前 ✕ 和遮罩都是直接关，看着像「点了没生成」。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在生成分享链接，等这一轮跑完再关（关掉就看不到新链接了）');
+      return;
+    }
+    onClose();
+  };
+
   const refresh = async () => {
     try {
       const s = await api.lanStatus();
@@ -129,13 +141,17 @@ export default function ShareLinkDialog({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>
             <IconGlobe /> {i18n.t('ka14f1a96')}
           </b>
-          <button className="btn ghost sm" onClick={onClose} title={i18n.t('kb15d9127')}>
+          <button
+            className="btn ghost sm"
+            onClick={requestClose}
+            title={busy ? '正在生成链接，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+          >
             <IconClose />
           </button>
         </div>

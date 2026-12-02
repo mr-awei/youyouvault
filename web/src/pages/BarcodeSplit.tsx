@@ -24,11 +24,12 @@ import { getApiToken } from '../api/core';
 import { useLicense } from '../app/LicenseGate';
 import { buildWorkReportTable } from '../lib/work-report-table';
 import { confirmDialog } from '../components/Dialogs';
+import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
 import { subscribeEvents } from '../events';
 import BatchCropStudio, { type CropItem } from '../components/BatchCropStudio';
 import Select from '../components/Select';
 import i18n from '../i18n';
-import type { AdjustParams, FolderNode } from '../types';
+import { isAdjustDefault, type AdjustParams, type FolderNode } from '../types';
 import BatchWbStudio from '../components/BatchWbStudio';
 
 interface Props {
@@ -227,8 +228,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   /** 编号前：每个产品的图片、用户自己挑的前 5 张（key = 产品文件夹） */
   const [numberFiles, setNumberFiles] = useState<Record<string, string[]>>({});
   const [numberPicks, setNumberPicks] = useState<Record<string, string[]>>({});
-  /** 上一轮编号 / 入库的失败个数：>0 时该步骤不算完成，别让「一半成功」被当成整批做完 */
-  const [numberFailed, setNumberFailed] = useState(0);
+  /** 入库的失败个数：>0 时该步骤不算完成，别让「一半成功」被当成整批做完 */
   const [importFailed, setImportFailed] = useState(0);
   /** 编号串行锁：state 更新是异步的，连点时只有 ref 拦得住 */
   const numberBusyRef = useRef(false);
@@ -264,6 +264,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const [subCustom, setSubCustom] = useState('产品图');
   /** 用户手动跳到某一步；null = 自动跟随第一个未完成步骤 */
   const [stepOverride, setStepOverride] = useState<StepKey | null>(null);
+  /** 「来源与输出」配置区是否展开：扫描完自动收起，把屏幕让给流程 */
+  const [cfgOpen, setCfgOpen] = useState(true);
   /** 手动分组：当前勾选的图片（相对源目录） */
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [moveTarget, setMoveTarget] = useState('ungrouped');
@@ -285,11 +287,22 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const [cropStudioOpen, setCropStudioOpen] = useState(false);
   const [cropStudioItems, setCropStudioItems] = useState<CropItem[]>([]);
   /**
+   * 用户主动关掉裁切台后，后台的 1:1 复查 / 写回收尾不该再把它弹回来。
+   * 之前 checkRatios 的异步回调会在关闭请求之后 setOpen(true)，看着就是「点了关闭没反应」。
+   */
+  const cropDismissedRef = useRef(false);
+  /**
    * 第 6 步：批量矫正白平衡。
    * 每个文件夹一套独立参数（key = 小写目录），切换文件夹不会带着上一夹的数值。
    */
   const [wbOpen, setWbOpen] = useState(false);
-  const [wbParams, setWbParams] = useState<Record<string, AdjustParams>>({});
+  /**
+   * key = 小写目录。值显式允许 undefined：
+   * Record<string, T> 在 strict 下会把「没这个 key」算成 T，读 map[key] 时
+   * 解构/取属性就会像 2026-12-02 那次一样直接崩（Cannot destructure property ... of 'p'）。
+   * 标成 T | undefined，漏写防护会变成编译错误，而不是运行时白屏。
+   */
+  const [wbParams, setWbParams] = useState<Record<string, AdjustParams | undefined>>({});
   const [wbApplied, setWbApplied] = useState<Record<string, { files: number }>>({});
   const [wbSkipped, setWbSkipped] = useState(false);
   /**
@@ -311,6 +324,21 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const [changedDirs, setChangedDirs] = useState<Record<string, { code: string; files: number }>>({});
   /** 上传时只传改动过的文件夹（默认开；没有改动记录时不显示这个选项） */
   const [onlyChangedUpload, setOnlyChangedUpload] = useState(true);
+
+  /**
+   * 这一页从头到尾都在攒结果（扫描分组、构图、编号、入库、上传），关窗口或刷新一下就全没了。
+   * 页面没有「关闭按钮」可拦，只能靠 beforeunload —— 和设置页同一个套路。
+   */
+  useBeforeUnloadGuard(
+    !!scan ||
+      !!applied ||
+      !!ratios ||
+      !!cropReport ||
+      !!numbered ||
+      !!imported ||
+      edits.length > 0 ||
+      manualFolders.length > 0
+  );
   /** 输出根目录落在哪个库内部（决定「已在库内就别重复入库」以及入库落位层级） */
   const [rootLib, setRootLib] = useState<{
     inside: { id: number; name: string; active: boolean; relPath: string[] } | null;
@@ -343,6 +371,11 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     const timer = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 500);
     return () => clearInterval(timer);
   }, [scanning]);
+
+  // 扫描有结果后把「来源与输出」收起：这几行配置一天只改一次，不该一直占半屏
+  useEffect(() => {
+    if (scan || manualDir) setCfgOpen(false);
+  }, [scan, manualDir]);
 
   // 扫描进度：后端每处理一批就推一次，界面才有「正在干什么」的反馈
   useEffect(() => {
@@ -567,7 +600,6 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setNumberPicks({});
     setNumberReading(false);
     setPickerOpen(false);
-    setNumberFailed(0);
     setImported(null);
     setImportFailed(0);
     setImportSkipped(false);
@@ -578,6 +610,9 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setReported(false);
     // 换了一批文件夹，上一次的「哪些被改过」/白平衡参数就不作数了
     setChangedDirs({});
+    // 勾选也回到默认：新批次的文件夹虽然可能同名，但上一轮「全不选」的 false 会被继承下来，
+    // 结果整批默认零参与，点主按钮只会弹「没有勾选任何文件夹」，看着像功能坏了
+    setFolderPick({ ratio: {}, number: {}, import: {}, upload: {} });
     setWbParams({});
     setWbApplied({});
     setWbSkipped(false);
@@ -586,10 +621,31 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setCropStudioItems([]);
   };
 
+  /**
+   * 下游已经有结果时，清掉之前先问一句。
+   * 构图检查、编号、入库、上传都可能是几百张跑出来的，误点一下「清除」就得从头再来。
+   */
+  const confirmResetDownstream = async () => {
+    const hasResult =
+      !!ratios ||
+      !!cropReport ||
+      !!numbered ||
+      !!applied ||
+      !!imported ||
+      Object.keys(numberFiles).length > 0;
+    if (!hasResult) return true;
+    return await confirmDialog('清空后面的结果？', {
+      detail: '构图检查、编号、入库、上传的结果都会作废，需要从头再跑一遍。',
+    });
+  };
+
   /** 记下「这几个文件夹的文件被改写过」：上传步骤据此只传改动过的 */
   const markChanged = (list: { dir: string; code: string; files: number }[]) => {
     const useful = list.filter((it) => it.dir && it.files > 0);
     if (!useful.length) return;
+    // 又有新改动了，OMS 上那份就过期了：上传步骤得重新走一遍，
+    // 否则步骤条继续挂着「已上传」的绿勾，用户以为后台已经是最新的
+    setUploadedOk(false);
     setChangedDirs((prev) => {
       const next = { ...prev };
       for (const it of useful) {
@@ -616,7 +672,11 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       }
       // 换成另一批文件夹时，编号/入库/上传/报表的旧结果不能带过来
       // （已扫描并建好文件夹时，现成文件夹只用于报表，别动扫描那条线的结果）
-      if (!applied && res.dir !== manualDir) resetDownstream();
+      if (!applied && res.dir !== manualDir) {
+        // 换批次会清掉下游结果：先确认，手滑选错文件夹不至于把编号/入库白做
+        if (!(await confirmResetDownstream())) return;
+        resetDownstream();
+      }
       setManualDir(res.dir);
       setManualFolders(res.folders);
       setManualNames({});
@@ -689,6 +749,9 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
 
   const queryOms = async () => {
     if (!scan) return;
+    // 行内「重试」按钮和顶部主按钮共用这个入口：前一次还没回来就别再发一次，
+    // 否则多个请求抢着写 edits，最后落在界面上的可能是更早那次的结果
+    if (omsQuerying) return;
     if (!omsLoggedIn) {
       onToast('还没有登录 OMS：请点右上角头像 →「登录 / 激活授权」，登录后本页自动同步', 'error');
       return;
@@ -1257,6 +1320,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   }, [ratioKey]);
 
   const runRatio = async () => {
+    // 用户主动重新检查 1:1：允许复查结果再次打开裁切台
+    cropDismissedRef.current = false;
     setApplyMode('ratio');
     try {
       const items = await checkRatios();
@@ -1265,19 +1330,33 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         onToast('还没有可检查的文件夹：先创建产品文件夹，或选一个已整理好的文件夹', 'error');
         return;
       }
-      const bad = items.reduce((n, it) => n + it.notSquare.length, 0);
+      // 只有「有宽高」的才进裁切台；读不到尺寸的单独算，别混进报错数字里吓人
+      const fixableCount = (it: BarcodeRatioItemResult) =>
+        it.notSquare.filter((f) => !f.unknown && f.width > 0 && f.height > 0).length;
+      const bad = items.reduce((n, it) => n + fixableCount(it), 0);
+      const unreadable = items.reduce(
+        (n, it) => n + it.notSquare.filter((f) => f.unknown || !f.width || !f.height).length,
+        0
+      );
+      const badDirs = items.filter((it) => fixableCount(it) > 0);
       if (bad) {
-        const detail = items
-          .filter((it) => it.notSquare.length)
+        const detail = badDirs
           .slice(0, 3)
-          .map((it) => `${it.code}（${it.notSquare.length} 张）`)
+          .map((it) => `${it.code}（${fixableCount(it)} 张）`)
           .join('、');
         onToast(
-          `有 ${bad} 张图不是 1:1 或读不到尺寸：${detail}${items.filter((it) => it.notSquare.length).length > 3 ? ' 等' : ''}。已打开批量裁切台，可逐张调整；也可点「自动居中裁剪」一键处理（HEIC 会自动转成 jpg）。`,
+          `有 ${bad} 张图不是 1:1：${detail}${badDirs.length > 3 ? ' 等' : ''}${
+            unreadable ? `（另有 ${unreadable} 张读不到尺寸，已跳过）` : ''
+          }。已打开批量裁切台，可逐张调整；也可点「自动居中裁剪」一键处理（HEIC 会自动转成 jpg）。`,
           'error'
         );
         // 检查出不合格图片就自动打开裁切台；已经开着时不要重复弹
         if (!cropStudioOpen) void openBatchCrop(items);
+      } else if (unreadable) {
+        // 本页确实处理不了：裁切台都打不开，只能提示别拦路，否则这一步永远过不去
+        onToast(
+          `检查完成：其余都是 1:1；有 ${unreadable} 张图读不到尺寸（HEIC 或文件损坏），本页裁不了已跳过，建议在资源管理器里确认这几张。`
+        );
       } else {
         onToast(
           applied
@@ -1301,6 +1380,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
    * 裁切台会走 /api/barcode/crop-rects 原地覆盖，而不是图库任务。
    */
   const openBatchCrop = async (source: BarcodeRatioItemResult[] | null = null) => {
+    // 用户已经主动关掉了，别让后台回调把同一个窗口又弹回来
+    if (cropDismissedRef.current) return;
     // 自动打开时 ratios 的 setState 还没生效，直接传刚查到的结果，避免拿到旧值
     let list = source || ratios;
     if (!list) {
@@ -1312,9 +1393,19 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         return;
       }
     }
-    const bad = (list || []).filter((it) => it.notSquare.length);
+    const bad = (list || []).filter((it) =>
+      it.notSquare.some((f) => !f.unknown && f.width > 0 && f.height > 0)
+    );
     if (!bad.length) {
-      onToast(list ? '没有需要裁剪的图片，全部已经是 1:1' : '还没有可检查的文件夹，请先创建产品文件夹', 'error');
+      const unreadable = (list || []).reduce((n, it) => n + it.notSquare.length, 0);
+      onToast(
+        list
+          ? unreadable
+            ? `这 ${unreadable} 张图读不到尺寸，裁切台打不开它们；其余都是 1:1，可以直接继续`
+            : '没有需要裁剪的图片，全部已经是 1:1'
+          : '还没有可检查的文件夹，请先创建产品文件夹',
+        list && unreadable ? undefined : 'error'
+      );
       return;
     }
     const items: CropItem[] = [];
@@ -1352,15 +1443,23 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         return;
       }
     }
-    const bad = (list || []).filter((it) => it.notSquare.length);
+    // 只送有宽高的：读不到尺寸的图服务端也裁不了，送过去只会多一条失败记录
+    const cropFiles = (it: BarcodeRatioItemResult) =>
+      it.notSquare.filter((f) => !f.unknown && f.width > 0 && f.height > 0).map((f) => f.file);
+    const bad = (list || []).filter((it) => cropFiles(it).length > 0);
     if (!bad.length) {
-      onToast(list ? '没有需要裁剪的图片，全部已经是 1:1' : '还没有可检查的文件夹，请先创建产品文件夹', 'error');
+      onToast(
+        list
+          ? '没有能自动裁剪的图片：要么已经是 1:1，要么读不到尺寸（只能在资源管理器里处理）'
+          : '还没有可检查的文件夹，请先创建产品文件夹',
+        list ? undefined : 'error'
+      );
       return;
     }
     setApplyMode('crop');
     try {
       const res = await api.barcodeCrop(
-        bad.map((it) => ({ code: it.code, dir: it.dir, files: it.notSquare.map((f) => f.file) }))
+        bad.map((it) => ({ code: it.code, dir: it.dir, files: cropFiles(it) }))
       );
       setCropReport(res.items);
       // 记下改写过哪些文件夹：上传时只传这些，不用把 300 个都重传一遍
@@ -1371,9 +1470,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       );
       const cropped = res.items.reduce((n, it) => n + it.cropped.length, 0);
       const failedItems = res.items.flatMap((it) => it.errors);
-      // 裁完再核一次，确认真的都是 1:1
+      // 裁完再核一次，确认真的都是 1:1（读不到尺寸的不算：本来就裁不了）
       const after = await checkRatios();
-      const stillBad = (after || []).reduce((n, it) => n + it.notSquare.length, 0);
+      const stillBad = (after || []).reduce(
+        (n, it) => n + it.notSquare.filter((f) => !f.unknown && f.width > 0 && f.height > 0).length,
+        0
+      );
       onToast(
         failedItems.length || stillBad
           ? `已裁剪 ${cropped} 张；${failedItems.length} 张写入失败${stillBad ? `，复查仍有 ${stillBad} 张非 1:1` : ''}：${failedItems
@@ -1531,7 +1633,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         `还有 ${unfilled.length} 个 eBay 文件夹没选够前五张（${unfilled
           .slice(0, 3)
           .map((f) => f.code)
-          .join('、')}${unfilled.length > 3 ? ' 等' : ''}），先点缩略图选好再编号；非 eBay 会自动编号`,
+          .join('、')}${unfilled.length > 3 ? ' 等' : ''}），先点缩略图选好再编号；非 eBay 会自动编号。` +
+          '如果只想重试失败的文件夹，在「参与编号」里把已经编号好的取消勾选即可。',
         'error'
       );
       return;
@@ -1577,9 +1680,6 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       setReported(false);
       const total = res.results.reduce((n, r) => n + r.files.length, 0);
       const failed = res.results.reduce((n, r) => n + r.errors.length, 0);
-      // 有失败就不算「编号完成」：步骤条保持未完成，用户能看见并重试，
-      // 否则一半目录还是原文件名，后面入库/上传会按错的顺序走
-      setNumberFailed(failed);
       // 跳过分两种：按平台圈选没选上的、选上了但夹里没图的，别混成一句
       const notPicked = outputFolders.length - pickCount('number');
       const empty = pickedFolders('number').length - targets.length;
@@ -1619,20 +1719,21 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
 
   /** 第 7 步：把已编号的文件夹登记进图库（扫描建的文件夹、现成文件夹都支持） */
   const runImport = async () => {
-    if (!scan && !manualDir) return;
+    // 以前这里直接 return：按钮点了没反应也没提示，用户以为卡住了
+    if (!scan && !manualDir) {
+      onToast('还没有可入库的内容：先扫描照片并创建文件夹，或选一个已整理好的文件夹', 'error');
+      return;
+    }
     setImportSkipped(false);
     if (!outputFolders.length) {
       onToast('还没有可入库的文件夹', 'error');
       return;
     }
     // 缺完整编码就停下：入库会把文件夹名当编码写进图库，带着错的编码进去很难改
-    if (missingCodeSkus.length) {
-      onToast(
-        `有 ${missingCodeSkus.length} 个 SKU 缺完整编码（${missingCodeSkus.slice(0, 3).join('、')}${
-          missingCodeSkus.length > 3 ? ' 等' : ''
-        }），补齐后才能入库`,
-        'error'
-      );
+    // 只算「这一步勾选参与」的文件夹 —— 没勾的夹子不入库，不该拖住整批
+    const missImport = missingCodesFor('import');
+    if (missImport.length) {
+      onToast(missingCodesMsg(missImport, '入库'), 'error');
       return;
     }
     // 不检查「是否已编号」：文件夹可能上一轮就编过号（甚至是在资源管理器里手工改的），
@@ -1705,14 +1806,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       onToast('还没有登录 OMS：请点右上角头像 →「登录 / 激活授权」，登录后本页自动同步', 'error');
       return;
     }
-    // 缺完整编码就不开传：宁可停下，也别传一半留下脏数据（现成文件夹同样检查）
-    if (missingCodeSkus.length) {
-      onToast(
-        `有 ${missingCodeSkus.length} 个 SKU 缺完整编码（${missingCodeSkus.slice(0, 3).join('、')}${
-          missingCodeSkus.length > 3 ? ' 等' : ''
-        }），补齐后才能上传`,
-        'error'
-      );
+    // 缺完整编码就不开传：宁可停下，也别传一半留下脏数据（现成文件夹同样检查，只看勾选的）
+    const missUpload = missingCodesFor('upload');
+    if (missUpload.length) {
+      onToast(missingCodesMsg(missUpload, '上传'), 'error');
       return;
     }
     // 没扫描时只面对现成文件夹：直接按 SKU 文件夹名上传，没有产品名可比对
@@ -1889,10 +1986,44 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const insideActiveLib = !!rootLib?.inside?.active;
   /** 库内入库时实际会落到的层级（11月 / 20261127） */
   const importTargetPath = [...(rootLib?.inside?.relPath || []), dateFolder.trim() || shootDate];
-  // 已经在当前库里就默认跳过入库（保留「仍要入库」给监听没跑起来的情况）
+  /**
+   * 已经在当前库里就默认跳过入库（保留「仍要入库」给监听没跑起来的情况）。
+   * 只回收「自动跳过」：把输出目录改到库外后这一步要重新变成待办，
+   * 否则步骤条一直挂着「入库已完成」，用户以为已经登记过了。手动点的「跳过」不动。
+   */
+  const autoImportSkipRef = useRef(false);
   useEffect(() => {
-    if (applied && insideActiveLib) setImportSkipped(true);
+    if (applied && insideActiveLib) {
+      autoImportSkipRef.current = true;
+      setImportSkipped(true);
+    } else if (applied && autoImportSkipRef.current) {
+      autoImportSkipRef.current = false;
+      setImportSkipped(false);
+    }
   }, [applied, insideActiveLib]);
+
+  /**
+   * 编号失败的文件夹（只看这一步参与的）。
+   * 以前用的是「上一批的失败数」，而编号可以分批跑（先 eBay 再非 eBay）：
+   * 后一批全成功就把前一批的失败覆盖成 0，步骤条直接变绿，实际上还有文件夹没编号。
+   * 现在按每个文件夹自己的 errors 算：重试成功会被新结果替换掉，
+   * 用户主动取消勾选的文件夹也不再拖住这一步。
+   */
+  const numberErrorsInScope = (numbered || []).filter((r) => {
+    if (!r.errors.length) return false;
+    const dir = String(r.dir || '').toLowerCase();
+    return pickedFolders('number').some((f) => f.folder.toLowerCase() === dir);
+  }).length;
+  /**
+   * 参与编号、夹里也有图、却一次都没编号过的文件夹。
+   * 少了这一条，分批编号时新加进来的文件夹会被「上一步已完成」蒙过去。
+   * 空文件夹不算：编号本来就跳过它们（提示里也是这么说的）。
+   */
+  const numberMissingInScope = pickedFolders('number').filter((f) => {
+    if (!(numberFiles[f.folder] || []).length) return false;
+    const dir = f.folder.toLowerCase();
+    return !(numbered || []).some((r) => String(r.dir || '').toLowerCase() === dir);
+  }).length;
 
   /** 各步骤完成状态：当前步骤 = 第一个没完成的 */
   const stepDone: Record<StepKey, boolean> = {
@@ -1907,13 +2038,19 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     // 核对只看「能不能建文件夹」：缺编码 / 没产品图才算没做完，产品名不挡
     review: !!scan && scan.groups.length > 0 && codeIssues.length === 0,
     copy: outputFolders.length > 0,
-    // 有不是 1:1 的图就停在这一步：用户手动裁完再检查一次即可继续
+    // 有不是 1:1 的图就停在这一步：用户手动裁完再检查一次即可继续。
+    // 「读不到尺寸」的图不算拦路：本页没有手段能修它（裁切台都打不开），
+    // 以前会把这一步永远钉死、反复把人拉回构图。
     // 没有 eBay 组时这一步无事可做，直接算完成，别让用户卡在「检查 1:1」
-    ratio: !ebayFolders.length || (!!ratios && ratios.every((it) => it.notSquare.length === 0)),
+    ratio:
+      !ebayFolders.length ||
+      (!!ratios &&
+        ratios.every((it) => it.notSquare.every((f) => f.unknown || !f.width || !f.height))),
     // 白平衡是可选步骤：应用过任意一个夹，或明确点了「跳过」，都算完成
     wb: wbSkipped || Object.keys(wbApplied).length > 0,
-    // 有失败不算完成：编号/入库里任何一张出错，都要停在原步让用户处理
-    number: !!numbered && numberFailed === 0,
+    // 有失败、或还有该编号却没编号的文件夹，都不算完成：
+    // 编号/入库里任何一张出错，都要停在原步让用户处理
+    number: !!numbered && numberErrorsInScope === 0 && numberMissingInScope === 0,
     import: (!!imported && importFailed === 0) || importSkipped,
     upload: uploadedOk || uploadSkipped,
     report: reported,
@@ -1928,6 +2065,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const currentKey: StepKey =
     scanning || (!scan && !manualDir) ? 'scan' : (stepOverride ?? autoCurrentKey);
   const notSquareTotal = (ratios || []).reduce((n, it) => n + it.notSquare.length, 0);
+  /**
+   * 读不到尺寸的图（HEIC 解不开、文件损坏）：裁切台里没有可用比例，本页无法处理。
+   * 单独计数、只提示不拦路，别让「构图」永远判不过。
+   */
+  const unmeasurableTotal = (ratios || []).reduce(
+    (n, it) => n + it.notSquare.filter((f) => f.unknown || !f.width || !f.height).length,
+    0
+  );
+  /** 真正还能裁的（有宽高）：只有这些才算「必须处理」 */
+  const fixableNotSquare = notSquareTotal - unmeasurableTotal;
   const scanPct =
     scanProgress && scanProgress.total > 0
       ? Math.min(100, Math.round((scanProgress.done / scanProgress.total) * 100))
@@ -1973,8 +2120,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     a.code.localeCompare(b.code, 'zh-CN', { numeric: true });
   const ebayFolderList = outputFolders.filter((f) => platformOf(f.code) === 'eBay').sort(byCode);
   const otherFolderList = outputFolders.filter((f) => platformOf(f.code) !== 'eBay').sort(byCode);
-  /** 需要处理的文件夹（有非 1:1 图的那些），处理完的会从这个列表里消失 */
-  const ratioBadItems = (ratios || []).filter((it) => it.notSquare.length);
+  /** 需要处理的文件夹（有能裁的非 1:1 图的那些），处理完的会从这个列表里消失 */
+  const ratioBadItems = (ratios || []).filter((it) =>
+    it.notSquare.some((f) => !f.unknown && f.width > 0 && f.height > 0)
+  );
+  /**
+   * 真正设过白平衡参数的文件夹数。
+   * 直接数 keys 会把「重置本夹」写回默认值的那些也算进去，
+   * 于是本页显示「已设置 5 个」、弹层里却是「已设置 0 个夹」，同一个数字两处对不上。
+   */
+  const wbReadyCount = Object.entries(wbParams).filter(([, p]) => !isAdjustDefault(p)).length;
   /** 本次真正被改写过的文件夹清单 */
   const changedList = Object.values(changedDirs);
   const changedFilesTotal = changedList.reduce((n, c) => n + c.files, 0);
@@ -2005,6 +2160,19 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         ),
       ];
   const hasFolders = outputFolders.length > 0;
+  /**
+   * 建完文件夹后又回去改了编码：磁盘上的目录名还是旧的，
+   * 而入库/上传用的是编辑后的新编码 —— 两边对不上，图库里的编码和文件夹名会不一致。
+   * 只提醒 + 给个回第 4 步的入口，不自动重建（重建涉及 cleanStale，得用户自己确认）。
+   */
+  const codeDrift = applied
+    ? applied.results.filter((r) => {
+        const edit = edits[r.sourceIndex];
+        if (!edit || edit.skip || !r.code) return false;
+        const next = String(edit.code || '').trim();
+        return !!next && next !== String(r.code).trim();
+      }).length
+    : 0;
   // 不同步骤只提醒跟自己有关的缺口：还没建文件夹时别在「创建文件夹」这一步报缺文件夹
   const showMissingCode =
     missingCodeSkus.length > 0 &&
@@ -2025,6 +2193,25 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       currentKey === 'report');
   const hasHardBlocker = missingCodeSkus.length > 0 || !hasFolders;
 
+  /**
+   * 某一步「实际参与」的范围里缺完整编码的文件夹。
+   *
+   * 现成文件夹模式以前按全部已选文件夹算：目录里只要混进一个非 SKU 的（封面、杂图、上一批），
+   * 入库和上传就被永久锁死 —— 页面里既没有改名入口，把该文件夹「全不选」也解不开。
+   * 现在只看这一步勾选的那些，取消勾选就能绕开；扫描模式仍然按分组算。
+   */
+  const missingCodesFor = (step: PickStep): string[] => {
+    if (scan) return missingCodeSkus;
+    const picked = new Set(pickedFolders(step).map((f) => f.code));
+    return missingCodeSkus.filter((name) => picked.has(name));
+  };
+
+  /** 缺编码的报错文案：现成文件夹模式下补一句「怎么绕开」，否则用户只能干瞪眼 */
+  const missingCodesMsg = (list: string[], action: string): string =>
+    `有 ${list.length} 个 SKU 缺完整编码（${list.slice(0, 3).join('、')}${
+      list.length > 3 ? ' 等' : ''
+    }），补齐后才能${action}${scan ? '' : '；也可以在下方取消勾选这些文件夹先跳过'}`;
+
   /** 进入某一步前必须齐备的东西；返回空串表示可以进入 */
   const canEnterStep = (key: StepKey): string => {
     if (key === 'scan') {
@@ -2042,11 +2229,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
     if (key === 'ratio' || key === 'wb' || key === 'number' || key === 'import') {
       if (!outputFolders.length) return '请先创建产品文件夹（输出目录里至少有一个 SKU 子文件夹）';
-      // 入库要把文件夹名当编码写进图库，先补齐编码再进
-      if (key === 'import' && missingCodeSkus.length) {
-        return `有 ${missingCodeSkus.length} 个 SKU 缺完整编码（${missingCodeSkus.slice(0, 3).join('、')}${
-          missingCodeSkus.length > 3 ? ' 等' : ''
-        }），补齐后才能入库`;
+      // 入库要把文件夹名当编码写进图库，先补齐编码再进（只看这一步参与的那些）
+      if (key === 'import') {
+        const miss = missingCodesFor('import');
+        if (miss.length) return missingCodesMsg(miss, '入库');
       }
       return '';
     }
@@ -2054,11 +2240,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       if (!outputFolders.length && !(manualDir && manualFolders.length)) {
         return '请先选择一个包含若干 SKU 子文件夹的父文件夹，或先扫描并创建文件夹';
       }
-      if (missingCodeSkus.length) {
-        return `有 ${missingCodeSkus.length} 个 SKU 缺完整编码（${missingCodeSkus.slice(0, 3).join('、')}${
-          missingCodeSkus.length > 3 ? ' 等' : ''
-        }），补齐后才能上传`;
-      }
+      const miss = missingCodesFor('upload');
+      if (miss.length) return missingCodesMsg(miss, '上传');
       return '';
     }
     if (key === 'report') {
@@ -2081,6 +2264,24 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
     setStepOverride(key);
   };
+
+  // Alt + ← / → 上一步 / 下一步，Alt + 1..9、0 直接跳到第 N 步：几百个文件夹时少点几次鼠标
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const i = STEP_DEFS.findIndex((s) => s.key === currentKey);
+      let target: StepKey | undefined;
+      if (e.key === 'ArrowRight') target = STEP_DEFS[i + 1]?.key;
+      else if (e.key === 'ArrowLeft') target = STEP_DEFS[i - 1]?.key;
+      else if (/^[1-9]$/.test(e.key)) target = STEP_DEFS[Number(e.key) - 1]?.key;
+      else if (e.key === '0') target = STEP_DEFS[9]?.key;
+      if (!target) return;
+      e.preventDefault();
+      goStep(target);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [currentKey, goStep]);
 
   // 进入「图片编号」步骤就把产品文件夹的图片读进来，产品图行直接显示 1..5 的数字角标
   useEffect(() => {
@@ -2188,6 +2389,37 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       )}
 
       <div className="card" style={{ marginBottom: 14 }}>
+        {/* 来源与输出：日常跑批时这一整块是固定配置，扫描完自动收起，只留一行摘要 */}
+        <details open={cfgOpen} onToggle={(e) => setCfgOpen(e.currentTarget.open)}>
+          <summary
+            style={{
+              cursor: 'pointer',
+              fontSize: 12.5,
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            来源与输出
+            <span
+              className="hint"
+              style={{
+                fontWeight: 400,
+                flex: 1,
+                minWidth: 0,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={`${srcDir || '未选源目录'} → ${rootDir || '未选输出目录'}`}
+            >
+              {srcDir ? srcDir.split(/[\\/]/).pop() : '未选源目录'} → {rootDir ? rootDir : '未选输出目录'}
+              {date ? ` · ${date}` : ''}
+            </span>
+          </summary>
+          <div style={{ marginTop: 10 }}>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
           <span style={{ width: 88, color: 'var(--muted)', fontSize: 12.5 }}>{i18n.t('k87dc3326')}</span>
           <input
@@ -2321,6 +2553,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
             {subEnabled && subMode === 'custom' ? `/${subCustom || '分类'}` : ''}/编码；源目录里的子文件夹会原样保留
           </span>
         </div>
+          </div>
+        </details>
 
         {!isDesktop && (
           <div className="hint" style={{ marginTop: 10 }}>
@@ -2365,62 +2599,119 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         )}
       </div>
 
-      {/* 九步流程条：未扫描也显示；材料不齐时点进去只提示缺什么，不切换 */}
-      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-        {STEP_DEFS.map((s, i) => {
-          // 还没扫描 / 没载入文件夹时，别把「什么都不用做」的步骤显示成绿色已完成；
-          // 用现成文件夹时，前四步（识别/查询/核对/创建）本来就不走，也不打勾
-          const skipped = !scan && !!manualDir && SKIPPED_WHEN_MANUAL.includes(s.key);
-          const done = stepDone[s.key] && (!!scan || !!manualDir) && !skipped;
-          const active = s.key === currentKey;
-          const blocked = canEnterStep(s.key);
-          return (
-            <button
-              key={s.key}
-              type="button"
-              title={blocked || `跳到「${s.title}」`}
-              onClick={() => goStep(s.key)}
-              style={{
-                padding: '3px 10px',
-                borderRadius: 999,
-                fontSize: 12,
-                cursor: blocked && !active ? 'not-allowed' : 'pointer',
-                border: `1px solid ${
-                  active ? 'var(--accent, #4c8dff)' : done ? 'var(--ok, #3c9d5d)' : 'var(--line)'
-                }`,
-                color: active ? 'var(--accent, #4c8dff)' : done ? 'var(--ok, #3c9d5d)' : 'var(--muted)',
-                background: active ? 'rgba(76, 141, 255, 0.12)' : 'transparent',
-                fontWeight: active ? 600 : 400,
-                opacity: blocked && !active ? 0.6 : 1,
-              }}
-            >
-              {done ? '✓' : i + 1} {s.title}
-            </button>
-          );
-        })}
-        {stepOverride && stepOverride !== autoCurrentKey && (
-          <button
-            className="btn ghost sm"
-            onClick={() => setStepOverride(null)}
-            title={`自动步骤是「${STEP_DEFS.find((s) => s.key === autoCurrentKey)?.title || ''}」`}
-          >
-            回到当前步骤
-          </button>
-        )}
-        {STEP_DEFS.findIndex((s) => s.key === currentKey) < STEP_DEFS.length - 1 && (
-          <button
-            className="btn sm"
-            onClick={() => {
-              const i = STEP_DEFS.findIndex((s) => s.key === currentKey);
-              const next = STEP_DEFS[i + 1];
-              if (next) goStep(next.key);
+      {/* 十步流程条：序号 + 状态一眼看清；「下一步」固定在最右边，不用在按钮堆里找 */}
+      {(() => {
+        const isSkipped = (key: StepKey) => !scan && !!manualDir && SKIPPED_WHEN_MANUAL.includes(key);
+        const isDone = (key: StepKey) => !!stepDone[key] && (!!scan || !!manualDir) && !isSkipped(key);
+        const doneCount = STEP_DEFS.filter((s) => isDone(s.key)).length;
+        const curIdx = STEP_DEFS.findIndex((s) => s.key === currentKey);
+        const nextStep = curIdx >= 0 ? STEP_DEFS[curIdx + 1] : undefined;
+        const prevStep = curIdx > 0 ? STEP_DEFS[curIdx - 1] : undefined;
+        return (
+          <div
+            style={{
+              display: 'flex',
+              gap: 8,
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              marginBottom: 10,
             }}
-            title="跳到下一步（材料不齐会提示）"
           >
-            下一步 →
-          </button>
-        )}
-      </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
+              {STEP_DEFS.map((s, i) => {
+                const done = isDone(s.key);
+                const active = s.key === currentKey;
+                const blocked = canEnterStep(s.key);
+                return (
+                  <React.Fragment key={s.key}>
+                    {i > 0 && <span style={{ color: 'var(--line)', fontSize: 11 }}>›</span>}
+                    <button
+                      type="button"
+                      title={blocked || `跳到「${s.title}」`}
+                      onClick={() => goStep(s.key)}
+                      aria-current={active ? 'step' : undefined}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '4px 10px 4px 5px',
+                        borderRadius: 8,
+                        fontSize: 12,
+                        cursor: blocked && !active ? 'not-allowed' : 'pointer',
+                        border: `1px solid ${
+                          active ? 'var(--accent, #4c8dff)' : done ? 'var(--ok, #3c9d5d)' : 'var(--line)'
+                        }`,
+                        color: active
+                          ? 'var(--accent, #4c8dff)'
+                          : done
+                            ? 'var(--ok, #3c9d5d)'
+                            : 'var(--muted)',
+                        background: active ? 'rgba(76, 141, 255, 0.12)' : 'transparent',
+                        fontWeight: active ? 600 : 400,
+                        opacity: blocked && !active ? 0.55 : 1,
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 18,
+                          height: 18,
+                          borderRadius: '50%',
+                          display: 'grid',
+                          placeItems: 'center',
+                          fontSize: 11,
+                          fontWeight: 700,
+                          background: active
+                            ? 'var(--accent, #4c8dff)'
+                            : done
+                              ? 'rgba(60, 157, 93, 0.16)'
+                              : 'transparent',
+                          color: active ? '#fff' : done ? 'var(--ok, #3c9d5d)' : 'var(--muted)',
+                          border: active || done ? 'none' : '1px solid var(--line)',
+                        }}
+                      >
+                        {done && !active ? '✓' : i + 1}
+                      </span>
+                      {s.title}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className="hint" title="已完成的步骤数（跳过的步骤也算完成）">
+                {doneCount}/{STEP_DEFS.length}
+              </span>
+              {prevStep && (
+                <button
+                  className="btn sm ghost"
+                  onClick={() => goStep(prevStep.key)}
+                  title={`上一步：${prevStep.title}（Alt + ←）`}
+                >
+                  ← {prevStep.title}
+                </button>
+              )}
+              {stepOverride && stepOverride !== autoCurrentKey && (
+                <button
+                  className="btn ghost sm"
+                  onClick={() => setStepOverride(null)}
+                  title={`自动步骤是「${STEP_DEFS.find((s) => s.key === autoCurrentKey)?.title || ''}」`}
+                >
+                  回到当前步骤
+                </button>
+              )}
+              {nextStep && (
+                <button
+                  className="btn sm primary"
+                  onClick={() => goStep(nextStep.key)}
+                  title={`下一步：${nextStep.title}（材料不齐会提示缺什么）`}
+                >
+                  下一步 · {nextStep.title} →
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 没有扫描结果：第 1 步的动作直接摆在这里，别只留一个报表入口 */}
       {!scan && !scanning && !manualDir && (
@@ -2467,7 +2758,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
             </button>
             <button
               className="btn ghost sm"
-              onClick={() => {
+              onClick={async () => {
+                if (!(await confirmResetDownstream())) return;
                 setManualDir('');
                 setManualFolders([]);
                 setManualNames({});
@@ -2814,6 +3106,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 edit={edits[i] || { code: g.code, skip: false }}
                 omsBaseUrl={oms?.baseUrl || ''}
                 onRetryOms={queryOms}
+                omsBusy={omsQuerying}
                 onToast={onToast}
                 selectedFiles={selectedFiles}
                 onToggleFile={toggleSelectFile}
@@ -3056,6 +3349,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   <div>
                     缺完整编码 {missingCodeSkus.length} 个：{missingCodeSkus.slice(0, 4).join('、')}
                     {missingCodeSkus.length > 4 ? ' 等' : ''} —— 补齐后才能继续下一步
+                    {/* 现成文件夹模式改不了名：告诉用户还有「取消勾选」这条路，否则只能干瞪眼 */}
+                    {!scan && '（不想补的话，在下方把对应的文件夹取消勾选即可跳过）'}
                   </div>
                 )}
                 {showMissingFolder && <div>还没有产品文件夹：先回第 4 步「创建文件夹」</div>}
@@ -3078,6 +3373,32 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 有 {flowIssues.length} 个待补项（缺编码 / 没产品图的会挡住创建文件夹）：
                 {flowIssues.slice(0, 4).join('；')}
                 {flowIssues.length > 4 ? ` 等 ${flowIssues.length} 项` : ''}
+              </div>
+            )}
+            {codeDrift > 0 && currentKey !== 'scan' && currentKey !== 'copy' && (
+              <div
+                style={{
+                  marginBottom: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: '1px solid var(--warn, #d08b2c)',
+                  background: 'rgba(208, 139, 44, 0.12)',
+                  color: 'var(--warn, #d08b2c)',
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  lineHeight: 1.7,
+                  display: 'flex',
+                  gap: 8,
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>
+                  有 {codeDrift} 个组的编码在建好文件夹之后改过：磁盘上的目录名还是旧的，入库/上传会用新编码去对旧目录。
+                </span>
+                <button className="btn sm" onClick={() => goStep('copy')} disabled={applying}>
+                  回第 4 步重建文件夹
+                </button>
               </div>
             )}
             <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -3128,10 +3449,17 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   <button className="btn primary" onClick={runRatio} disabled={applying}>
                     {applyMode === 'ratio' ? '检查中…' : notSquareTotal ? '重新检查 1:1' : '检查 1:1'}
                   </button>
-                  <button className="btn" onClick={() => openBatchCrop()} disabled={applying}>
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      cropDismissedRef.current = false;
+                      void openBatchCrop();
+                    }}
+                    disabled={applying}
+                  >
                     打开批量裁切
                   </button>
-                  {notSquareTotal > 0 && (
+                  {fixableNotSquare > 0 && (
                     <button className="btn" onClick={runCrop} disabled={applying}>
                       {applyMode === 'crop' ? '裁剪中…' : '自动居中裁剪'}
                     </button>
@@ -3174,7 +3502,9 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                               >
                                 <input
                                   type="checkbox"
-                                  checked={!!folderPick.ratio[f.folder]}
+                                  // 必须带上默认值：1:1 默认只查 eBay，直接取 !!folderPick 会显示成「全没勾」，
+                                  // 第一次点击把 undefined 改成 true，参与范围其实没变 —— 看起来就是点了没反应
+                                  checked={folderPick.ratio[f.folder] ?? pickDefault('ratio', f.code)}
                                   onChange={(e) =>
                                     setPick('ratio', (prev) => ({ ...prev, [f.folder]: e.target.checked }))
                                   }
@@ -3199,7 +3529,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                         {ratioBadItems.length ? (
                           <>
                             <b style={{ color: 'var(--warn, #d08b2c)' }}>
-                              需要处理 {ratioBadItems.length} 个 / {notSquareTotal} 张
+                              需要处理 {ratioBadItems.length} 个 / {fixableNotSquare} 张
                             </b>
                             （{ratioBadItems.slice(0, 8).map((it) => it.code).join('、')}
                             {ratioBadItems.length > 8 ? ' 等' : ''}）
@@ -3210,6 +3540,11 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                         ；<span style={{ color: 'var(--ok, #2f9e44)' }}>
                           已符合、不会被改动 {ratios.length - ratioBadItems.length} 个
                         </span>
+                        {unmeasurableTotal > 0 && (
+                          <span style={{ color: 'var(--warn, #d08b2c)' }}>
+                            另有 {unmeasurableTotal} 张读不到尺寸（本页裁不了，已从统计里排除，建议在资源管理器里确认）
+                          </span>
+                        )}
                       </span>
                       {changedList.length > 0 && (
                         <span>
@@ -3249,9 +3584,9 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                       {Object.values(wbApplied).reduce((n, a) => n + a.files, 0)} 张
                     </span>
                   )}
-                  {Object.keys(wbParams).filter((k) => k).length > 0 && (
+                  {wbReadyCount > 0 && (
                     <span className="hint" style={{ flexBasis: '100%' }}>
-                      已设置 {Object.keys(wbParams).length} 个文件夹的白平衡参数（再打开弹层可继续调）。
+                      已设置 {wbReadyCount} 个文件夹的白平衡参数（再打开弹层可继续调）。
                     </span>
                   )}
                 </>
@@ -3288,15 +3623,18 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   <button className="btn primary" onClick={runImport} disabled={applying}>
                     {applyMode === 'import' ? '入库中…' : insideActiveLib ? '仍要入库' : '入库'}
                   </button>
+                  {/* 跳过是可逆的：点错了能退回来，否则只能重扫/重建才能让这一步重新变成待办 */}
                   <button
-                    className="btn ghost"
+                    className={importSkipped ? 'btn' : 'btn ghost'}
                     disabled={applying}
+                    title={importSkipped ? '取消跳过：这一步会重新变成待办' : '这批不需要入库，直接进下一步'}
                     onClick={() => {
-                      setImportSkipped(true);
-                      onToast('已跳过入库，可继续下一步', 'info');
+                      const next = !importSkipped;
+                      setImportSkipped(next);
+                      onToast(next ? '已跳过入库，可继续下一步' : '已取消跳过，入库这一步需要重新做', 'info');
                     }}
                   >
-                    跳过入库
+                    {importSkipped ? '取消跳过入库' : '跳过入库'}
                   </button>
                   {pickRow('import', '入库')}
                   {pickCount('import') < outputFolders.length && (
@@ -3313,14 +3651,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                     {applyMode === 'upload' || applyMode === 'manual-upload' ? '上传中…' : '上传 OMS'}
                   </button>
                   <button
-                    className="btn ghost"
+                    className={uploadSkipped ? 'btn' : 'btn ghost'}
                     disabled={applying}
+                    title={uploadSkipped ? '取消跳过：这一步会重新变成待办' : '这批不用传到 OMS，直接进下一步'}
                     onClick={() => {
-                      setUploadSkipped(true);
-                      onToast('已跳过上传，可继续下一步', 'info');
+                      const next = !uploadSkipped;
+                      setUploadSkipped(next);
+                      onToast(next ? '已跳过上传，可继续下一步' : '已取消跳过，上传这一步需要重新做', 'info');
                     }}
                   >
-                    跳过上传
+                    {uploadSkipped ? '取消跳过上传' : '跳过上传'}
                   </button>
                   {/* 只传改动过的：没有改动记录时（例如全程没裁切）不显示，避免误导 */}
                   {changedList.length > 0 && (
@@ -3399,10 +3739,14 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   <button
                     className="btn ghost sm"
                     style={{ marginLeft: 'auto' }}
-                    onClick={() => {
+                    onClick={async () => {
+                      if (!(await confirmResetDownstream())) return;
                       setManualDir('');
                       setManualFolders([]);
                       setManualNames({});
+                      // 和第 8 步那张卡上的「清除」保持一致：这批文件夹的结果跟着作废，
+                      // 否则步骤条还挂着上一批的绿勾（构图/编号/入库/上传都已完成）
+                      resetDownstream();
                     }}
                   >
                     清除
@@ -3549,11 +3893,15 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 }`}
               {currentKey === 'ratio' &&
                 (ratios
-                  ? notSquareTotal
-                    ? `有 ${notSquareTotal} 张图不是 1:1 或读不到尺寸（HEIC 也在内），必须处理成正方形。`
-                    : ebayFolders.length
-                      ? '勾选的图都是 1:1，可以继续编号。'
-                      : '没有勾选任何文件夹，跳过 1:1 检查。'
+                  ? fixableNotSquare
+                    ? `有 ${fixableNotSquare} 张图不是 1:1，必须处理成正方形${
+                        unmeasurableTotal ? `；另有 ${unmeasurableTotal} 张读不到尺寸，本页裁不了，已跳过` : ''
+                      }。`
+                    : unmeasurableTotal
+                      ? `其余都是 1:1；有 ${unmeasurableTotal} 张读不到尺寸，本页裁不了，建议在资源管理器里确认后再继续。`
+                      : ebayFolders.length
+                        ? '勾选的图都是 1:1，可以继续编号。'
+                        : '没有勾选任何文件夹，跳过 1:1 检查。'
                   : '创建文件夹后，先检查图片是否 1:1。')}
               {currentKey === 'wb' &&
                 (Object.keys(wbApplied).length
@@ -3612,6 +3960,38 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 ? `当前库 / ${importTargetPath.join(' / ')}（目录已在库内，默认跳过入库）`
                 : `${activeFolder?.name || activeLibName || i18n.t('k1dae2087')} · ${i18n.t('k948019e4')}`}
             </div>
+
+            {/* 列表很长时上面的步骤条会滚出屏幕：这里再放一份「上一步 / 下一步」，
+                始终贴在屏幕底部，不用为了翻页再滚回顶上 */}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10, justifyContent: 'flex-end' }}>
+              <span className="hint" style={{ marginRight: 'auto' }}>
+                第 {STEP_DEFS.findIndex((s) => s.key === currentKey) + 1}/{STEP_DEFS.length} 步 ·{' '}
+                {STEP_DEFS.find((s) => s.key === currentKey)?.title || ''}
+              </span>
+              {(() => {
+                const i = STEP_DEFS.findIndex((s) => s.key === currentKey);
+                const prev = STEP_DEFS[i - 1];
+                const next = STEP_DEFS[i + 1];
+                return (
+                  <>
+                    {prev && (
+                      <button className="btn sm ghost" onClick={() => goStep(prev.key)} title={`上一步：${prev.title}（Alt + ←）`}>
+                        ← {prev.title}
+                      </button>
+                    )}
+                    {next && (
+                      <button
+                        className="btn sm primary"
+                        onClick={() => goStep(next.key)}
+                        title={`下一步：${next.title}（Alt + →）`}
+                      >
+                        {next.title} →
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
           </div>
       )}
 
@@ -3621,7 +4001,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
           defaultRatio="1:1"
           grouped
           onToast={onToast}
-          onClose={() => setCropStudioOpen(false)}
+          onClose={() => {
+            cropDismissedRef.current = true;
+            setCropStudioOpen(false);
+          }}
           onSaved={(folders) => {
             markChanged(folders);
             const files = folders.reduce((n, f) => n + f.files, 0);
@@ -3636,9 +4019,14 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
             }
           }}
           onDone={() => {
-            // 按文件夹保存时裁切台会保持打开：复查比例并刷新分组列表（已裁完的文件夹会消失）
+            // 按文件夹保存时裁切台会保持打开：复查比例并刷新分组列表（已裁完的文件夹会消失）。
+            // 判据要和裁切台一致：只剩「读不到尺寸」的图时没人能再裁，必须收掉窗口，
+            // 否则它会一直挂在那儿，用户只能自己点关闭。
             void checkRatios().then((items) => {
-              if ((items || []).some((it) => it.notSquare.length)) void openBatchCrop(items);
+              const stillFixable = (items || []).some((it) =>
+                it.notSquare.some((f) => !f.unknown && f.width > 0 && f.height > 0)
+              );
+              if (stillFixable) void openBatchCrop(items);
               else setCropStudioOpen(false);
               setStepOverride(null);
             });
@@ -3672,6 +4060,8 @@ interface GroupRowProps {
   edit: GroupEdit;
   omsBaseUrl: string;
   onRetryOms: () => void;
+  /** 正在查询 OMS：行内「重试」跟着禁用，否则连点会并发跑好几遍全量查询 */
+  omsBusy?: boolean;
   onToast: (msg: string, kind?: 'info' | 'error') => void;
   onChange: (next: GroupEdit) => void;
   /** 手动分组：当前勾选的图片（相对源目录） */
@@ -3695,6 +4085,7 @@ function GroupRow({
   edit,
   omsBaseUrl,
   onRetryOms,
+  omsBusy = false,
   onToast,
   onChange,
   selectedFiles,
@@ -3960,8 +4351,8 @@ function GroupRow({
               <button className="btn sm" onClick={() => openOms()}>
                 {i18n.t('k52a0f368')}
               </button>
-              <button className="btn sm" onClick={onRetryOms}>
-                {i18n.t('k132c5cdc')}
+              <button className="btn sm" onClick={onRetryOms} disabled={omsBusy}>
+                {omsBusy ? '查询中…' : i18n.t('k132c5cdc')}
               </button>
             </div>
           )}
@@ -3969,8 +4360,8 @@ function GroupRow({
           {showError && (
             <div style={alertStyle}>
               <span>{edit.omsNote || i18n.t('k8280f081', { p0: '—' })}</span>
-              <button className="btn sm" onClick={onRetryOms}>
-                {i18n.t('k132c5cdc')}
+              <button className="btn sm" onClick={onRetryOms} disabled={omsBusy}>
+                {omsBusy ? '查询中…' : i18n.t('k132c5cdc')}
               </button>
               <button className="btn sm" onClick={() => openOms()}>
                 {i18n.t('k52a0f368')}

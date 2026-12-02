@@ -1,6 +1,6 @@
 # 图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.9.0-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.9.1-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-下载与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#7-架构与数据流)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#9-常用命令)
@@ -53,7 +53,7 @@ Windows 桌面端（Electron）＋ 本地服务（Node）＋ Web UI，同一套�
 每个 Release 说明里都带有该安装包的 **SHA256**，下载后先核对：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.9.0.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.9.1.exe SHA256
 ```
 
 输出的哈希与 Release 说明里的一致才可以安装；不一致说明下载不完整或被替换，请重新下载。
@@ -159,7 +159,7 @@ flowchart LR
 ### 4.6 编辑、标注与增强
 
 - **大图（灯箱）**：左右翻页、空格播放 / 退出、缩放、打星、详情面板、底部缩略图条、幻灯片；打开即预热前后张与高清图
-- **裁切**：单张裁切（比例 / 尺寸 / 自动焦点），全屏批量裁切台；条码流程的 1:1 构图台把「裁切 / 扩图 / 补色」合成一步——选框拖出原图就是向外扩图，超出部分用纯色背景补齐（先按画面边缘自动估色，也能用吸管在图上取色），条码 / 胶带这类穿帮用画笔或套索盖掉；实时预览、可批量扩图
+- **裁切**：单张裁切（比例 / 尺寸 / 自动焦点），全屏批量裁切台；条码流程的 1:1 构图台把「裁切 / 扩图 / 补色」合成一步——选框拖出原图就是向外扩图，超出部分由原图边缘像素向外延续（颜色、亮度、饱和度连续，接缝处无色差），条码 / 胶带这类穿帮用画笔或套索盖掉；实时预览、可批量扩图
 - **调色**：曝光、曲线、直方图、自动色调、预设观感；全屏调色台另有色轮 / 色板
 - **标注**：画笔与图形标注层，撤销 / 重做，卡片显示标注数
 - **擦除修复**：局部消除（inpaint）
@@ -195,7 +195,7 @@ flowchart LR
   3. 核对编码（缺编码 / 没产品图会拦住）
   4. 创建文件夹（按「日期 / 编码」复制，可手动挑图、识别嵌套）
   5. 1:1 构图（eBay 方形校验，可跳批量裁切台）
-  6. 白平衡（按文件夹分区、大图精调，每个夹点一次中性灰定自己的色温色调）
+  6. 白平衡（按文件夹分区、大图精调，每个夹点一次中性灰定自己的色温色调；列表每夹横排 5 张预览，能搜编码、按「未设置 / 已设置 / 已应用」筛，几百个夹子不用逐行翻）
   7. 图片编号（eBay 手选前五张，非 eBay 按拍摄顺序）
   8. 入库（登记进图库，层级跟随磁盘目录）
   9. OMS 上传（登录 OMS，按 5 位主 SKU 取完整编码 + 产品图传 OSS）
@@ -203,6 +203,8 @@ flowchart LR
   - 该页面切走不卸载，后台继续跑
   - 1:1 / 编号 / 入库 / 上传都能「全选 / 只选 eBay / 只选 非eBay / 全不选」，几百个文件夹不必逐个点
   - 裁切和白平衡只写回真正需要改的文件，上传时可勾「只上传改动过的文件夹」
+  - 白平衡精调的大图走本地预览缓存（按文件修改时间失效，原图改过不会读到旧图），当前张加载完会预取前后两张，翻页基本秒开；直方图直接复用大图的取样，不再重复请求同一张 1600px
+  - 白平衡写回后，列表里的缩略图会立刻换成处理后的颜色（缓存带版本号，不会停在旧图）
   - 产品名与编码写入标签
   - 工作报表可「复制成可直接粘进 Excel 的表格」
 - **移动 / 手工上传**：支持把已入库图片移动到指定编码目录、手工选择文件夹补传
@@ -544,15 +546,15 @@ Get-Content release-build\release-body.md
 # 2 全量验证
 npm run verify
 # 3 提交
-git add -A && git commit -m "chore(release): v1.9.0"
+git add -A && git commit -m "release: v1.9.1"
 # 4 打 tag 并推送（CI 会自动构建、生成 SHA256、发 Release）
-git tag v1.9.0
+git tag v1.9.1
 git push origin main --tags
 ```
 
 - tag 必须是 `v` + 版本号，且与 `package.json` 一致
 - CI 成功后 `/releases/latest` 就是这一版；客户端自动更新从这里取
-- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.9.0`
+- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.9.1`
 - `workflow_dispatch` 只能出 `rolling` 预发布，不能代替正式 tag
 
 ### 11.5 热更

@@ -247,6 +247,8 @@ export interface HardwareInfo {
     gpuUsable: boolean;
     candidate: boolean;
     disabledForSession: boolean;
+    /** 最近一次「为什么用 CPU / 显卡」的决策（还没跑过模型时为 null） */
+    plan?: { device: 'cpu' | 'auto'; code: string; reason: string; form: string; label: string; at: string } | null;
     note: string;
   };
   probedAt: string;
@@ -1107,7 +1109,13 @@ export function hasAnyCurve(curves: CurveSet | undefined): boolean {
 }
 
 /** 参数是否全为默认值（批量/保存按钮的禁用判断） */
-export function isAdjustDefault(p: AdjustParams): boolean {
+export function isAdjustDefault(p: AdjustParams | null | undefined): boolean {
+  /*
+   * 调用方经常直接读 map[key]（例如批量白平衡里「这个文件夹还没调过」），
+   * 此时拿到的是 undefined。缺省 = 全默认，直接返回 true；
+   * 在这里解构 undefined 会让整个批量白平衡一打开就崩。
+   */
+  if (!p) return true;
   const { curves, hueSat, colorMixer, colorGrade, ...rest } = p;
   return (
     Object.values(rest).every((v) => Math.abs(v) < 0.5) &&

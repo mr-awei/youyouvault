@@ -17,7 +17,7 @@ import { db, getLibraryGeneration, getActiveLibrary } from './db.js';
 import { MODEL_CACHE_DIR, DATA_DIR } from './config.js';
 import { KNOWN_SHA256 } from './model-fetch.js';
 import { createJob, finishJob } from './jobs.js';
-import { withDevicePreference } from './lib/onnx-device.js';
+import { FORM, withDevicePreference } from './lib/onnx-device.js';
 import { openIndex } from './lib/clip-index.js';
 import { scanBuckets } from './lib/clip-scan.js';
 import { getTransformers } from './lib/transformers.js';
@@ -112,7 +112,11 @@ async function getExtractor() {
     extractorReady = false;
     // 先确保 transformers 已加载（只真正走到 AI 功能时才触发 onnxruntime 加载）
     const { pipeline: tfPipeline } = await getTransformers();
-    // 有显卡就挂在显卡上跑：视觉塔是导入时逐张过，CPU 上是大头
+    /**
+     * 标成 quantized，让设备决策层按「形态」而不是「有没有卡」来选路
+     * （实测 RTX 3070：q8 视觉塔 CPU 8.1ms/张、DML 15.1ms/张，默认图优化还会直接崩进程；
+     * 同机 fp32 超分反而是 2.3 倍）。这样换到 fp32 权重时不用改这里，策略会自动改用显卡。
+     */
     extractorPromise = withDevicePreference(
       (device) =>
         tfPipeline('image-feature-extraction', MODEL_ID, {
@@ -120,7 +124,8 @@ async function getExtractor() {
           device,
           progress_callback: onProgress('视觉塔'),
         }),
-      'CLIP 视觉塔'
+      'CLIP 视觉塔',
+      { form: FORM.quantized }
     )
       .then((p) => {
         extractorReady = true;
@@ -236,9 +241,11 @@ function getTextEncoder() {
       verifyPinnedModels(); // 文本塔与图像塔共用仓库权重，同样先过可信哈希清单
       const { AutoTokenizer: tfTokenizer, CLIPTextModelWithProjection: tfTextModel } = await getTransformers();
       const tokenizer = await tfTokenizer.from_pretrained(MODEL_ID);
+      // 文本塔同样是 q8：交给设备决策层按形态选路（当前会判成 CPU）
       const model = await withDevicePreference(
         (device) => tfTextModel.from_pretrained(MODEL_ID, { dtype: 'q8', device }),
-        'CLIP 文本塔'
+        'CLIP 文本塔',
+        { form: FORM.quantized }
       );
       textReady = true;
       return { tokenizer, model };

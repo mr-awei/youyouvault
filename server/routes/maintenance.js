@@ -4,9 +4,20 @@
 // 这些能力原先散在内部实现里，界面上没有任何入口：缩略图坏了、库里堆了孤儿文件、
 // DB 涨到几个 G，用户只能删库重来。这里收敛成一组可手动触发的维护动作。
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import { db, getPathIndexState, getSchemaWarnings, getThumbDir, retryPathIndex } from '../db.js';
+import { db, getActiveLibrary, getPathIndexState, getSchemaWarnings, getThumbDir, retryPathIndex } from '../db.js';
+import {
+  DATA_DIR,
+  EDIT_BACKUP_DIR,
+  IMAGE_DIR,
+  INSTALLER_CACHE_DIR,
+  LOG_DIR,
+  MODEL_CACHE_DIR,
+  TRASH_DIR,
+} from '../config.js';
+import { pruneUndoHistory } from '../lib/undo.js';
 import * as lib from '../library.js';
 import { getMissingCached, importLocalImages, readImportJob } from '../importer.js';
 import { existingThumbPath } from '../thumbs.js';
@@ -56,6 +67,167 @@ function dirSize(dir) {
   walk(dir);
   return { bytes, files };
 }
+
+/**
+ * 异步版目录体积：存储目录（原图）动辄几万文件，用同步 walk 会把事件循环钉住
+ * 数百毫秒 —— 设置页一打开，其它请求全排队。
+ */
+async function dirSizeAsync(dir) {
+  let bytes = 0;
+  let files = 0;
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop();
+    let ents;
+    try {
+      ents = await fsp.readdir(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of ents) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else if (e.isFile()) {
+        files++;
+        try {
+          bytes += (await fsp.stat(p)).size;
+        } catch {
+          /* 文件可能刚被删 */
+        }
+      }
+    }
+  }
+  return { bytes, files };
+}
+
+/** 单个路径的体积：文件按自身大小算，目录递归（用于清理前估「能腾出多少」） */
+async function measurePath(p) {
+  try {
+    const st = await fsp.stat(p);
+    if (!st.isDirectory()) return { bytes: st.size, files: 1 };
+  } catch {
+    return { bytes: 0, files: 0 };
+  }
+  return dirSizeAsync(p);
+}
+
+/** 删除路径并回报腾出的体积；删不掉（被占用）不计入 freed */
+async function removePath(p) {
+  const before = await measurePath(p);
+  try {
+    await fsp.rm(p, { recursive: true, force: true });
+    return before;
+  } catch (err) {
+    console.warn('[维护] 清理失败', p, err?.message || err);
+    return { bytes: 0, files: 0 };
+  }
+}
+
+/** 当前激活库的目录（库还没就绪时退回应用数据目录） */
+function activeLibPath() {
+  try {
+    return getActiveLibrary()?.path || DATA_DIR;
+  } catch {
+    return DATA_DIR;
+  }
+}
+
+/** 当前库的向量索引目录（CLIP / DINOv2 各一套，都能按需重建） */
+function vectorIndexDirs() {
+  const libPath = activeLibPath();
+  return [path.join(libPath, 'clip-index'), path.join(libPath, 'dino-index')];
+}
+
+/**
+ * 可统计 / 可清理的目录清单。
+ * cleanable 只给「删了能自己长回来、或本来就是一次性产物」的目录：
+ * 素材、缩略图、回收站、AI 模型一律只读显示 —— 它们要么用户的文件，要么要重新联网下载。
+ */
+function storageTargets() {
+  return [
+    { key: 'images', dirs: [IMAGE_DIR], cleanable: false },
+    { key: 'thumbs', dirs: [getThumbDir()], cleanable: false },
+    { key: 'trash', dirs: [TRASH_DIR], cleanable: false },
+    { key: 'models', dirs: [MODEL_CACHE_DIR], cleanable: false },
+    { key: 'backups', dirs: [EDIT_BACKUP_DIR], cleanable: true },
+    { key: 'installer', dirs: [INSTALLER_CACHE_DIR], cleanable: true },
+    { key: 'vectors', dirs: vectorIndexDirs(), cleanable: true },
+    { key: 'logs', dirs: [LOG_DIR], cleanable: true },
+  ];
+}
+
+/**
+ * 清理动作白名单：key 由前端传，但目录只从上面的固定清单来 ——
+ * 绝不能让接口接受任意路径（那等于把整个磁盘的删除权限挂到 HTTP 上）。
+ */
+const storageCleaners = {
+  /** 只留最近 20 份编辑备份。删行会连带丢版本历史，前端确认框里必须写明 */
+  backups: async () => {
+    const r = pruneUndoHistory({ keepCount: 20, keepBytes: 256 * 1024 ** 2 });
+    return { removed: r.removed, freed: r.freedBytes };
+  },
+  /** 安装器只在「修复运行时」时用一次，下完就能删 */
+  installer: async () => {
+    const r = await removePath(INSTALLER_CACHE_DIR);
+    return { removed: r.files, freed: r.bytes };
+  },
+  /** 向量索引：删掉后首次相似搜索会按 DB 流式重建，结果不变、只是那一次慢 */
+  vectors: async () => {
+    // 必须先放掉内存里的句柄：Windows 上被 worker 打开的文件 rm 会静默失败
+    try {
+      (await import('../clip.js')).resetVecCache?.();
+    } catch {
+      /* 模块没加载过等于没有句柄 */
+    }
+    try {
+      (await import('../lib/dino.js')).resetVecCache?.();
+    } catch {
+      /* 同上 */
+    }
+    let removed = 0;
+    let freed = 0;
+    for (const dir of vectorIndexDirs()) {
+      const r = await removePath(dir);
+      removed += r.files;
+      freed += r.bytes;
+    }
+    return { removed, freed };
+  },
+  /** 日志：今天的正在被主进程写着（Windows 上删不掉），只清更早的 */
+  logs: async () => {
+    let removed = 0;
+    let freed = 0;
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    let ents;
+    try {
+      ents = await fsp.readdir(LOG_DIR, { withFileTypes: true });
+    } catch {
+      return { removed, freed };
+    }
+    for (const e of ents) {
+      if (!e.isFile()) continue;
+      const p = path.join(LOG_DIR, e.name);
+      try {
+        const st = await fsp.stat(p);
+        if (st.mtimeMs >= startOfToday.getTime()) continue;
+        await fsp.rm(p, { force: true });
+        removed++;
+        freed += st.size;
+      } catch {
+        /* 被占用（正在写）：跳过即可，下次还能清 */
+      }
+    }
+    return { removed, freed };
+  },
+};
+
+/**
+ * 存储统计快照：进设置页就扫一遍全库目录太贵，60s 内复用上次结果。
+ * libKey 记着当时的库目录：切库后向量索引换了地方，不能把上一个库的体积接着显示。
+ */
+const STORAGE_TTL_MS = 60_000;
+let storageSnapshot = { at: 0, libKey: '', items: null };
 
 /** 缩略图目录里「库里已经没有对应记录」的文件 */
 function orphanThumbFiles() {
@@ -123,6 +295,55 @@ export function register(app, ctx) {
         undoCount: undo,
         sampleMissing,
       });
+    })
+  );
+
+  /**
+   * 存储占用：各处目录的体积与文件数。
+   * 用户报「C 盘满了」时，以前只能靠猜（模型？缩略图？日志？备份？）；
+   * 面板把每一处列清楚，能清的才给清理按钮。
+   */
+  app.get(
+    '/api/maintenance/storage',
+    asyncRoute(async (req, res) => {
+      const fresh = String(req.query.fresh || '') === '1';
+      const libKey = activeLibPath();
+      if (
+        !fresh &&
+        storageSnapshot.items &&
+        storageSnapshot.libKey === libKey &&
+        Date.now() - storageSnapshot.at < STORAGE_TTL_MS
+      ) {
+        return res.json({ ok: true, cached: true, items: storageSnapshot.items });
+      }
+      const items = [];
+      for (const t of storageTargets()) {
+        let bytes = 0;
+        let files = 0;
+        for (const dir of new Set(t.dirs.filter(Boolean))) {
+          const s = await dirSizeAsync(dir);
+          bytes += s.bytes;
+          files += s.files;
+        }
+        items.push({ key: t.key, bytes, files, path: t.dirs[0] || '', cleanable: t.cleanable });
+      }
+      storageSnapshot = { at: Date.now(), libKey, items };
+      res.json({ ok: true, cached: false, items });
+    })
+  );
+
+  /** 按 key 清理某个可清理目录；只接受白名单 key，路径不来自请求 */
+  app.post(
+    '/api/maintenance/storage/clean',
+    asyncRoute(async (req, res) => {
+      const key = String(req.body?.key || '');
+      const cleaner = storageCleaners[key];
+      if (!cleaner) return res.status(400).json({ ok: false, message: '不支持清理该目录' });
+      const r = await cleaner();
+      // 清完必须让快照失效：否则面板上还显示旧体积，用户会以为没清掉
+      storageSnapshot = { at: 0, libKey: '', items: null };
+      if (key === 'backups') ctx.sseBroadcast?.('library', { path: '/api/maintenance/storage' });
+      res.json({ ok: true, key, removed: r.removed || 0, freed: r.freed || 0 });
     })
   );
 

@@ -88,12 +88,29 @@ export default function BulkMetadataDialog({ ids, onClose, onToast, onUpdated }:
     }
   };
 
+  /**
+   * 提交中不能关：批量改信息还在跑，中途关掉 onUpdated 没人接，列表里还是旧数据。
+   * 但以前是按钮 disabled + 遮罩 short-circuit，按哪儿都没反应 —— 现在给一句提示。
+   */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在保存这批修改，等这一轮跑完再关（关掉列表不会刷新）', 'info');
+      return;
+    }
+    onClose();
+  };
+
   return (
-    <div className="modal-backdrop" onClick={busy ? undefined : onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>批量编辑信息 · 已选 {ids.length} 张</b>
-          <button className="btn ghost sm" onClick={onClose} disabled={busy} aria-label={i18n.t('kb15d9127')}>
+          <button
+            className="btn ghost sm"
+            onClick={requestClose}
+            aria-label={i18n.t('kb15d9127')}
+            title={busy ? '正在保存，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+          >
             <IconClose />
           </button>
         </div>
@@ -224,7 +241,7 @@ export default function BulkMetadataDialog({ ids, onClose, onToast, onUpdated }:
         <div className="modal-foot">
           <span style={{ fontSize: 12, color: 'var(--muted)' }}>{i18n.t('kdc5ef80a')}</span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={onClose} disabled={busy}>
+            <button className="btn" onClick={requestClose}>
               {i18n.t('k625fb26b')}
             </button>
             <button

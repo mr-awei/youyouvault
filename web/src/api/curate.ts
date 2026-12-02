@@ -148,6 +148,19 @@ export const curateAPI = {
       undoCount: number;
       sampleMissing: { id: number; path: string }[];
     }>('/api/maintenance/status'),
+  /** 存储占用：各处目录的体积/文件数；cleanable 为 false 的（素材、缩略图、回收站、模型）只统计 */
+  maintenanceStorage: (fresh = false) =>
+    request<{
+      ok: boolean;
+      cached: boolean;
+      items: { key: string; bytes: number; files: number; path: string; cleanable: boolean }[];
+    }>(`/api/maintenance/storage${fresh ? '?fresh=1' : ''}`),
+  /** 清理指定目录（key 走服务端白名单）：返回腾出的体积与被删文件数 */
+  maintenanceCleanStorage: (key: string) =>
+    request<{ ok: boolean; key: string; removed: number; freed: number; message?: string }>(
+      '/api/maintenance/storage/clean',
+      { method: 'POST', body: JSON.stringify({ key }) }
+    ),
   maintenanceRebuildThumbs: (limit = 300, beforeId = 0) =>
     request<{ ok: boolean; rebuilt: number; skipped: number; failed: number; nextBeforeId: number }>(
       '/api/maintenance/rebuild-thumbs',

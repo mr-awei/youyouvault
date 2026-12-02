@@ -76,7 +76,7 @@ export default function DeleteReasonDialog({ item, onCancel, onConfirm, onToast 
   };
 
   return (
-    <div className="modal-backdrop" onClick={onCancel}>
+    <div className="modal-backdrop">
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>

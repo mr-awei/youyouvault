@@ -10,9 +10,11 @@ interface Props {
   item: ImageItem;
   onToast?: (msg: string, kind?: 'info' | 'error') => void;
   onReplaced?: (item: ImageItem) => void;
+  /** 涂了遮罩还没擦除：外层据此判断关窗要不要确认 */
+  onDirty?: (dirty: boolean) => void;
 }
 
-export default function InpaintTab({ item, onToast, onReplaced }: Props) {
+export default function InpaintTab({ item, onToast, onReplaced, onDirty }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drawing = useRef(false);
   const last = useRef<{ x: number; y: number } | null>(null);
@@ -57,6 +59,8 @@ export default function InpaintTab({ item, onToast, onReplaced }: Props) {
     drawing.current = true;
     last.current = null;
     paint(null, point(e));
+    // 落笔就算「有未保存的遮罩」：关掉面板时这一笔会一起没
+    onDirty?.(true);
     e.currentTarget.setPointerCapture(e.pointerId);
   };
   const onMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -74,6 +78,7 @@ export default function InpaintTab({ item, onToast, onReplaced }: Props) {
     const c = canvasRef.current;
     c?.getContext('2d')?.clearRect(0, 0, c.width, c.height);
     setCoverage(null);
+    onDirty?.(false);
   };
 
   /** 透明画布导出的 PNG 在灰度化后白笔画仍为白；先垫黑底保证黑区明确是「保留」 */
@@ -110,6 +115,8 @@ export default function InpaintTab({ item, onToast, onReplaced }: Props) {
       setCoverage(r.coverage);
       onToast?.(i18n.t('k29c71509', { p0: (r.coverage * 100).toFixed(1) }), 'info');
       if (r.item) onReplaced?.(r.item);
+      // 这一笔已经写进文件了：把画布上的遮罩清掉，别让关窗时误报「有未保存的遮罩」
+      clearMask();
     } catch (err) {
       onToast?.(i18n.t('k8237fe7a', { p0: (err as Error).message }), 'error');
     } finally {

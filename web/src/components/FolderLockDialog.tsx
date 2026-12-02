@@ -78,7 +78,7 @@ export default function FolderLockDialog({
           : i18n.t('k5badf86c', { p0: folder.name });
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ width: 400 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>{title}</b>

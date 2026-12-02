@@ -135,10 +135,14 @@ export interface BarcodeImportResponse {
 
 const LONG_TIMEOUT_MS = 10 * 60 * 1000;
 
-/** 源目录里的图片预览地址；同源 GET 可直接给 <img src>。max 用于双击看大图 */
-export function barcodeThumbUrl(dir: string, name: string, max = 240) {
+/**
+ * 源目录里的图片预览地址；同源 GET 可直接给 <img src>。max 用于双击看大图。
+ * ver：改写像素（白平衡/画质）后 +1，让 240px 那档的浏览器缓存失效。
+ */
+export function barcodeThumbUrl(dir: string, name: string, max = 240, ver = 0) {
   const q = new URLSearchParams({ dir, name });
   if (max !== 240) q.set('max', String(max));
+  if (ver > 0) q.set('v', String(ver));
   return `/api/barcode/thumb?${q.toString()}`;
 }
 
@@ -206,7 +210,8 @@ export const barcodeAPI = {
       file: string;
       rect: { x: number; y: number; w: number; h: number };
       fill?: string;
-      masks?: { kind: 'brush' | 'poly'; points: [number, number][]; width?: number }[];
+      /** color：这一笔自己的颜色（自动填色按周围背景取到的），不填用 fill */
+      masks?: { kind: 'brush' | 'poly'; points: [number, number][]; width?: number; color?: string }[];
     }[]
   ) =>
     request<{

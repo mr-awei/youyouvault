@@ -68,6 +68,18 @@ export default function ScreenshotOverlay({ onImported, onToast }: Props) {
     void desktop?.endShot?.();
   }, []);
 
+  /**
+   * 上传中关掉整个遮罩，onImported 没人接，图库里看不到刚截的那张 —— 用户会以为没存上。
+   * 以前 Esc 直接 close、取消按钮 disabled，两种操作两种结果，现在统一到这儿。
+   */
+  const requestClose = useCallback(() => {
+    if (busy) {
+      onToast?.('正在入库，等这一轮跑完再关（中途关掉图库里看不到这张）', 'info');
+      return;
+    }
+    close();
+  }, [busy, close, onToast]);
+
   const onDown = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     startRef.current = { x: e.clientX, y: e.clientY };
@@ -153,7 +165,7 @@ export default function ScreenshotOverlay({ onImported, onToast }: Props) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        close();
+        requestClose();
       } else if (e.key === 'Enter') {
         e.preventDefault();
         void save(rect && rect.w > MIN_SIZE ? rect : undefined);
@@ -161,7 +173,7 @@ export default function ScreenshotOverlay({ onImported, onToast }: Props) {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [shot, rect, save, close]);
+  }, [shot, rect, save, requestClose]);
 
   if (!shot) return null;
 
@@ -206,7 +218,11 @@ export default function ScreenshotOverlay({ onImported, onToast }: Props) {
         <button className="btn sm ghost" disabled={busy} onClick={() => void save()}>
           {i18n.t('k7851c887')}
         </button>
-        <button className="btn sm ghost" disabled={busy} onClick={close}>
+        <button
+          className="btn sm ghost"
+          onClick={requestClose}
+          title={busy ? '正在入库，等这一轮跑完才能关' : undefined}
+        >
           {i18n.t('k625fb26b')}
         </button>
       </div>

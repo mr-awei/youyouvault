@@ -34,7 +34,16 @@ export default function FolderAppearanceDialog({ folder, onClose, onSaved, onToa
   const [color, setColor] = useState(folder.color || '');
   const [busy, setBusy] = useState(false);
 
-  useEscClose(onClose);
+  /** 保存请求还没回来就关窗，onSaved 没人接、侧栏那棵树不会刷新；拦一下但要说明白 */
+  const requestClose = () => {
+    if (busy) {
+      onToast('正在保存外观，等这一轮跑完再关（关掉侧栏不会刷新）', 'info');
+      return;
+    }
+    onClose();
+  };
+
+  useEscClose(requestClose);
 
   const save = async () => {
     setBusy(true);
@@ -50,11 +59,15 @@ export default function FolderAppearanceDialog({ folder, onClose, onSaved, onToa
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b><IconPalette size={14} /> 文件夹外观 · {folder.name}</b>
-          <button className="btn ghost sm" onClick={onClose} title={i18n.t('kb15d9127')}>
+          <button
+            className="btn ghost sm"
+            onClick={requestClose}
+            title={busy ? '正在保存，等这一轮跑完才能关' : i18n.t('kb15d9127')}
+          >
             <IconClose />
           </button>
         </div>
@@ -131,7 +144,7 @@ export default function FolderAppearanceDialog({ folder, onClose, onSaved, onToa
         <div className="modal-foot">
           <span style={{ fontSize: 12, color: 'var(--muted)' }}>{i18n.t('kbb2d06b7')}</span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={onClose} disabled={busy}>
+            <button className="btn" onClick={requestClose}>
               {i18n.t('k625fb26b')}
             </button>
             <button

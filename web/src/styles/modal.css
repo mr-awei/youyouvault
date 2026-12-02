@@ -105,7 +105,17 @@ textarea.input {
   padding: 10px 18px;
   border-radius: 11px;
   font-size: 13px;
-  z-index: 120;
+  /*
+   * 必须压过所有全屏工作台（.crop-studio / .color-room 130、灯箱 1200、各类 modal 110）
+   * 和堆叠查看器（9000），但仍在确认框（9500）之下：确认框是打断式的，盖住 toast 没关系。
+   *
+   * 注意：光靠这里的 z-index 不够。AppDialogs 以前渲染在 .app 里，而 .app 是
+   * position:relative + z-index:1，自成层叠上下文 —— toast 写 3400 也只等于「.app 这层」，
+   * 在裁切台（portal 到 body、130）里点「关闭」弹出的「正在写回」提示会被整个盖住，
+   * 用户看到的就是「点了没反应、Esc 也没反应」。现在 AppDialogs 已放到 .app 外面，
+   * 这里的层级才真正生效。
+   */
+  z-index: 9400;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
   animation: rise 0.2s ease;
   /* 报错提示可能较长（例如文件被占用），允许换行并限制最大宽度 */
@@ -116,12 +126,11 @@ textarea.input {
   word-break: break-word;
 }
 
-/* 失败提示：红色底 + 更高的层级（教程/弹窗打开时也要能看见） */
+/* 失败提示：红色底（层级已由 .toast 统一抬到 3400，这里不要再压低） */
 .toast-error {
   background: #8f1a2b;
   border-color: #c9304a;
   color: #fff;
-  z-index: 3300;
 }
 
 .spinner {

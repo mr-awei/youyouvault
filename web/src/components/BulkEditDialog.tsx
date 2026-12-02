@@ -16,6 +16,7 @@ import ColorRoom, { type FilmstripItem } from './ColorRoom';
 import SaveModeBlock, { SAVE_MODE_DEFAULT, type SaveModeState } from './SaveModeBlock';
 import type { WbSample } from './AdjustPanel';
 import { confirmDialog } from './Dialogs';
+import { useDiscardGuard } from '../hooks/useDiscardGuard';
 import i18n from '../i18n';
 
 const ADJUST_LABELS: Array<
@@ -94,7 +95,7 @@ export default function BulkEditDialog({
   onDone,
 }: Props) {
   // 每个文件夹一套参数：key = 文件夹绝对路径，空串 = 拿不到路径时退化成单组
-  const [byFolder, setByFolder] = useState<Record<string, AdjustParams>>({});
+  const [byFolder, setByFolder] = useState<Record<string, AdjustParams | undefined>>({});
   /** 正在编辑预设的文件夹 */
   const [activeKey, setActiveKey] = useState('');
   const [sample, setSample] = useState<WbSample | null>(null);
@@ -140,6 +141,27 @@ export default function BulkEditDialog({
     return !!p && !isAdjustDefault(p);
   });
   const workCount = multi ? readyGroups.reduce((n, g) => n + g.ids.length, 0) : ids.length;
+  /**
+   * 关窗前确认：调好的预设只存在内存里，点一下 ✕ / 遮罩就全没了。
+   * 没有任何一个文件夹调过参数（readyGroups 为空）才直接关 —— 那种情况关掉确实没损失。
+   */
+  const guardClose = useDiscardGuard(readyGroups.length > 0, onClose, {
+    detail: `还有 ${readyGroups.length} 个文件夹的预设没有应用（共 ${workCount} 张），关掉后需要重新调一遍。`,
+  });
+  /**
+   * running 时直接关：任务已经在服务端逐张跑，关窗口不会中断（进度留在任务列表）。
+   *
+   * 以前这里是 disabled: running，加上 ✕ / 遮罩 / 底部关闭三个按钮全 disabled ——
+   * 用户点哪儿都没反应，还以为程序卡死了。预设此时已经交给任务了，也不该再问「没应用」。
+   */
+  const requestClose = () => {
+    if (running) {
+      onToast?.('任务在后台继续跑，关掉这个窗口不影响结果；完成后可在任务列表查看', 'info');
+      onClose();
+      return;
+    }
+    guardClose();
+  };
 
   const allFilms = useMemo(() => (films || []).filter((f) => f.src), [films]);
   const filmList = useMemo(() => {
@@ -398,14 +420,19 @@ export default function BulkEditDialog({
   );
 
   return (
-    <div className="modal-backdrop" onClick={running ? undefined : onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card bulk-edit-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>
             批量调色 · 已选 {ids.length} 张
             {multi ? ` · ${groups.length} 个文件夹（各自一套预设）` : ''}
           </b>
-          <button className="btn sm ghost" onClick={onClose} disabled={running} aria-label={i18n.t('kb15d9127')}>
+          <button
+            className="btn sm ghost"
+            onClick={requestClose}
+            aria-label={i18n.t('kb15d9127')}
+            title={running ? '任务在后台继续跑，关掉这个窗口不影响结果' : i18n.t('kb15d9127')}
+          >
             <IconClose size={14} />
           </button>
         </div>
@@ -438,8 +465,12 @@ export default function BulkEditDialog({
         )}
 
         <div className="modal-foot">
-          <button className="btn sm ghost" onClick={onClose} disabled={running}>
-            {running ? i18n.t('k5e59fed7') : i18n.t('kb15d9127')}
+          <button
+            className="btn sm ghost"
+            onClick={requestClose}
+            title={running ? '任务在后台继续跑，关掉这个窗口不影响结果' : i18n.t('kb15d9127')}
+          >
+            {i18n.t('kb15d9127')}
           </button>
           {running ? (
             <button className="btn sm danger" onClick={cancel}>

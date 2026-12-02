@@ -6,6 +6,7 @@ import type { VersionInfo } from '../api';
 import type { ImageItem } from '../types';
 import { IconClose, IconCopy, IconDownload, IconRefresh, IconTrash, IconWand } from './Icons';
 import InpaintTab from './InpaintTab';
+import { useDiscardGuard } from '../hooks/useDiscardGuard';
 import i18n from '../i18n';
 
 /**
@@ -33,26 +34,33 @@ const TABS: { key: ToolkitTab; label: string; hint: string }[] = [
 
 export default function ImageToolkit({ item, tab = 'info', onClose, onToast, onReplaced }: Props) {
   const [active, setActive] = useState<ToolkitTab>(tab);
+  /** 多区域裁切里框了几个：框还没导出就关窗，等于白框 */
+  const [regionsDirty, setRegionsDirty] = useState(false);
+  /** 擦除面板上涂了遮罩还没执行：关掉同样白涂一遍 */
+  const [inpaintDirty, setInpaintDirty] = useState(false);
+  const requestClose = useDiscardGuard(regionsDirty || inpaintDirty, onClose, {
+    detail: '已经框好的区域、涂好的擦除遮罩都还没应用，关掉后需要重做一遍。',
+  });
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') requestClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [requestClose]);
 
   // 传送到 body：这个浮层可能开在大图预览里，而 .lightbox 会把 --text/--muted 拨成
   // 深色浮层用的浅色值——留在里面就会出现「白卡片 + 白字」（亮色主题下几乎看不见）
   return createPortal(
-    <div className="modal-backdrop tk-backdrop" onClick={onClose}>
+    <div className="modal-backdrop tk-backdrop">
       <div className="modal-card tk-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>{i18n.t('k616c5a20')}</b>
           <span className="tk-title" title={item.title}>
             {item.title}
           </span>
-          <button className="icon-btn" onClick={onClose} title={i18n.t('k01aadfea')}>
+          <button className="icon-btn" onClick={requestClose} title={i18n.t('k01aadfea')}>
             <IconClose />
           </button>
         </div>
@@ -72,8 +80,17 @@ export default function ImageToolkit({ item, tab = 'info', onClose, onToast, onR
           {active === 'info' && <InfoTab item={item} onToast={onToast} />}
           {active === 'ocr' && <OcrTab item={item} onToast={onToast} />}
           {active === 'versions' && <VersionsTab item={item} onToast={onToast} onReplaced={onReplaced} />}
-          {active === 'regions' && <RegionsTab item={item} onToast={onToast} />}
-          {active === 'inpaint' && <InpaintTab item={item} onToast={onToast} onReplaced={onReplaced} />}
+          {/*
+            多区域裁切常驻挂载、只用 display 隐藏：切到别的标签页再切回来，
+            已经框好的区域如果被卸载就全没了（用户会以为是自己点坏了）。
+          */}
+          <div style={{ display: active === 'regions' ? undefined : 'none' }}>
+            <RegionsTab item={item} onToast={onToast} onDirty={setRegionsDirty} />
+          </div>
+          {/* 擦除面板同样常驻挂载：切标签页回来遮罩还在，不会白涂 */}
+          <div style={{ display: active === 'inpaint' ? undefined : 'none' }}>
+            <InpaintTab item={item} onToast={onToast} onReplaced={onReplaced} onDirty={setInpaintDirty} />
+          </div>
         </div>
       </div>
     </div>,
@@ -360,7 +377,16 @@ interface Rect {
   h: number;
 }
 
-function RegionsTab({ item, onToast }: { item: ImageItem; onToast?: (m: string, kind?: 'info' | 'error') => void }) {
+function RegionsTab({
+  item,
+  onToast,
+  onDirty,
+}: {
+  item: ImageItem;
+  onToast?: (m: string, kind?: 'info' | 'error') => void;
+  /** 框的数量变化时通知外层：用来判断关窗前要不要确认 */
+  onDirty?: (dirty: boolean) => void;
+}) {
   const [rects, setRects] = useState<Rect[]>([]);
   const [draft, setDraft] = useState<Rect | null>(null);
   const [dir, setDir] = useState('');
@@ -371,6 +397,11 @@ function RegionsTab({ item, onToast }: { item: ImageItem; onToast?: (m: string, 
   const [ratio, setRatio] = useState(item.width && item.height ? item.width / item.height : 0);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
+
+  /** 框的数量变化就通知外层：关窗守卫据此判断要不要拦一下 */
+  useEffect(() => {
+    onDirty?.(rects.length > 0);
+  }, [rects.length, onDirty]);
 
   const point = (e: React.PointerEvent) => {
     const r = boxRef.current!.getBoundingClientRect();
