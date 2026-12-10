@@ -1255,6 +1255,20 @@ export default function BatchCropStudio({
   const [save, setSave] = useState<SaveModeState>(SAVE_MODE_DEFAULT);
   const [job, setJob] = useState<EditJobStatus | null>(null);
   const [starting, setStarting] = useState(false);
+  /**
+   * 文件夹模式的写回进度：图库任务有后端 job 的 done/total，
+   * 原地覆盖这条路是自己按文件夹串行跑的，得自己记「第几个夹 / 共几个夹」。
+   */
+  const [applyRun, setApplyRun] = useState<{
+    done: number;
+    total: number;
+    files: number;
+    totalFiles: number;
+    label: string;
+  } | null>(null);
+  /** 构图网格当前滚到第几个文件夹 */
+  const gridWrapRef = useRef<HTMLDivElement | null>(null);
+  const [groupPos, setGroupPos] = useState({ idx: 0, total: 0, key: '' });
   const startedRef = useRef(false);
   const errCount = useRef(0);
   const [pollErr, setPollErr] = useState('');
@@ -1296,6 +1310,38 @@ export default function BatchCropStudio({
     }
     return [...map.entries()].map(([key, list]) => ({ key, list }));
   }, [grouped, items]);
+
+  // 滚动时记录「当前在第几个文件夹」：三百多组连着滚，顶栏得有个位置感
+  useEffect(() => {
+    if (!grouped) return;
+    const wrap = gridWrapRef.current;
+    if (!wrap) return;
+    let raf = 0;
+    const measure = () => {
+      raf = 0;
+      const els = [...wrap.querySelectorAll<HTMLElement>('.cs-group')];
+      if (!els.length) return;
+      const base = wrap.getBoundingClientRect().top;
+      let idx = 0;
+      for (let i = 0; i < els.length; i += 1) {
+        // 上沿已经越过容器顶部的那一组，就是「当前」组
+        if (els[i].getBoundingClientRect().top - base <= 12) idx = i;
+        else break;
+      }
+      setGroupPos({ idx: idx + 1, total: els.length, key: els[idx].dataset.groupKey || '' });
+    };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(measure);
+    };
+    measure();
+    wrap.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll);
+    return () => {
+      wrap.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [grouped, groups.length]);
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const ratioRef = useRef(ratio);
@@ -1536,39 +1582,65 @@ export default function BatchCropStudio({
       // 文件夹模式：按每张图自己的框裁，原地覆盖。没有图库任务，直接请求后收尾。
       if (folderMode) {
         const folderItems = list.filter((it) => it.source);
+        // 一次全量提交时前端没有任何中间态：481 张要写十几秒，界面只有「正在写回…」，
+        // 用户不知道跑到哪了。按文件夹分批提交，进度条才能报「第几 / 共几个夹」。
+        const byCode = new Map<string, CropItem[]>();
+        for (const it of folderItems) {
+          const key = it.group || it.source!.code || '';
+          if (!byCode.has(key)) byCode.set(key, []);
+          byCode.get(key)!.push(it);
+        }
+        const chunks = [...byCode.entries()];
+        const totalFiles = folderItems.length;
+        const okKeys = new Set<string>();
+        const byDir = new Map<string, { dir: string; code: string; files: number }>();
+        const failedItems: { file: string; error?: string }[] = [];
+        let savedFiles = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          const [code, its] = chunks[i];
+          setApplyRun({ done: i, total: chunks.length, files: savedFiles, totalFiles, label: code });
+          try {
+            const r = await api.barcodeCropRects(
+              its.map((it) => ({
+                code: it.source!.code,
+                dir: it.source!.dir,
+                file: it.source!.file,
+                rect: plan[it.id],
+                // 扩图填色 + 涂抹：和裁切一起提交，服务端一次合成，不是三步
+                fill: colors[it.id] || autoColors[it.id] || '#ffffff',
+                masks: masks[it.id] || [],
+              }))
+            );
+            for (const x of r.items) {
+              if (x.cropped) okKeys.add(`${x.code}|${x.file}`);
+              else failedItems.push({ file: x.file, error: x.error });
+            }
+          } catch (err) {
+            // 单个文件夹失败不该把整批中断：记下来继续跑下一个
+            const msg = (err as Error).message || '未知错误';
+            for (const it of its) failedItems.push({ file: it.source!.file, error: msg });
+          }
+          for (const it of its) {
+            const src = it.source!;
+            if (!okKeys.has(`${src.code}|${src.file}`)) continue;
+            const key = src.dir.toLowerCase();
+            const row = byDir.get(key) || { dir: src.dir, code: src.code, files: 0 };
+            row.files += 1;
+            byDir.set(key, row);
+            savedFiles += 1;
+          }
+          setApplyRun({ done: i + 1, total: chunks.length, files: savedFiles, totalFiles, label: code });
+        }
         const label = subset?.length ? `「${subset[0].group || subset[0].source?.code || ''}」` : '';
-        const r = await api.barcodeCropRects(
-          folderItems.map((it) => ({
-            code: it.source!.code,
-            dir: it.source!.dir,
-            file: it.source!.file,
-            rect: plan[it.id],
-            // 扩图填色 + 涂抹：和裁切一起提交，服务端一次合成，不是三步
-            fill: colors[it.id] || autoColors[it.id] || '#ffffff',
-            masks: masks[it.id] || [],
-          }))
-        );
-        const failed = r.items.filter((x) => !x.cropped);
         onToast?.(
-          failed.length
-            ? `已保存${label} ${r.items.length - failed.length} 张；${failed.length} 张未生效（多为文件被资源管理器占用）：${failed
+          failedItems.length
+            ? `已保存${label} ${savedFiles} 张；${failedItems.length} 张未生效（多为文件被资源管理器占用）：${failedItems
                 .slice(0, 3)
                 .map((x) => `${x.file}：${x.error || '未知错误'}`)
-                .join('；')}${failed.length > 3 ? ' 等' : ''}`
-            : `已保存${label} ${r.items.length} 张，全部完成`,
-          failed.length ? 'error' : 'info'
+                .join('；')}${failedItems.length > 3 ? ' 等' : ''}`
+            : `已保存${label} ${savedFiles} 张，全部完成`,
+          failedItems.length ? 'error' : 'info'
         );
-        // 按文件夹回传「真的写了几张」：成功的不止一张时要能只上传这些文件夹
-        const okKeys = new Set(r.items.filter((x) => x.cropped).map((x) => `${x.code}|${x.file}`));
-        const byDir = new Map<string, { dir: string; code: string; files: number }>();
-        for (const it of folderItems) {
-          const src = it.source!;
-          if (!okKeys.has(`${src.code}|${src.file}`)) continue;
-          const key = src.dir.toLowerCase();
-          const row = byDir.get(key) || { dir: src.dir, code: src.code, files: 0 };
-          row.files += 1;
-          byDir.set(key, row);
-        }
         onSaved?.([...byDir.values()]);
         onDone?.();
         // 存过了就刷新「未保存」快照：接着 Esc 退出不该再被问一遍
@@ -1595,6 +1667,7 @@ export default function BatchCropStudio({
     } finally {
       startLock.current = false;
       setStarting(false);
+      setApplyRun(null);
     }
   };
 
@@ -1678,6 +1751,12 @@ export default function BatchCropStudio({
         <span className="cs-count" title="这次要处理的图片数量（列表里选中的这些），裁切 / 扩图 / 涂抹都只作用在它们身上">
           已选 {ids.length} 张
         </span>
+        {/* 三百多组一起滚的时候，根本不知道自己翻到哪了 —— 报个位置 */}
+        {grouped && groupPos.total > 0 && (
+          <span className="cs-hint" title="当前滚动到第几个文件夹">
+            第 {groupPos.idx}/{groupPos.total} 个文件夹{groupPos.key ? `：${groupPos.key}` : ''}
+          </span>
+        )}
         {focusBusy ? (
           <span
             className="cs-focus-state"
@@ -1722,12 +1801,12 @@ export default function BatchCropStudio({
       </div>
 
       <div className="cs-main">
-        <div className="cs-grid-wrap">
+        <div className="cs-grid-wrap" ref={gridWrapRef}>
           {groups.length ? (
             groups.map((g, gi) => {
               const offset = groups.slice(0, gi).reduce((n, x) => n + x.list.length, 0);
               return (
-                <div className="cs-group" key={`${g.key}-${gi}`}>
+                <div className="cs-group" key={`${g.key}-${gi}`} data-group-key={g.key || ''}>
                   <div className="cs-group-head">
                     <b>{g.key || '未分组'}</b>
                     <span className="cs-hint" title="这一组有几张图（按产品文件夹分组，可单独保存）">
@@ -2073,6 +2152,28 @@ export default function BatchCropStudio({
             </div>
           )}
 
+          {/* 原地覆盖的进度：按文件夹串行写，这里显示第几个夹、第几张 */}
+          {applyRun && (
+            <div className="cs-job" style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, fontSize: 12 }}>
+                <b>
+                  正在写回 {applyRun.done}/{applyRun.total} 个文件夹
+                  {applyRun.label ? `（当前：${applyRun.label}）` : ''}
+                </b>
+                <span style={{ color: 'var(--muted)' }}>
+                  {applyRun.files}/{applyRun.totalFiles} 张
+                </span>
+              </div>
+              <div className="run-progress">
+                <i
+                  style={{
+                    width: `${applyRun.total ? Math.round((applyRun.done / applyRun.total) * 100) : 0}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
           <div className="cs-foot">
             <button
               className="btn sm ghost"
@@ -2086,7 +2187,11 @@ export default function BatchCropStudio({
               onClick={requestClose}
             >
               {/* 写回中直接写在按钮上，不用 hover 也知道为什么关不掉 */}
-              {starting ? '正在写回…' : i18n.t('kb15d9127')}
+              {starting
+                ? applyRun
+                  ? `正在写回 ${applyRun.done}/${applyRun.total}…`
+                  : '正在写回…'
+                : i18n.t('kb15d9127')}
             </button>
             {running ? (
               <button

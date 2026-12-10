@@ -14,7 +14,15 @@ import { ensureFolderUnderParent, linkImageToFolder } from '../folders.js';
 import { ingest, setTags } from '../library.js';
 import { assertWritableDir } from '../lib/safe-path.js';
 import { decodeHeifFile, heifSharp } from '../lib/heif.js';
-import { naturalCompare, naturalSort, safeCodeName, scanDir, ScanCancelledError } from '../lib/barcode-split.js';
+import {
+  naturalCompare,
+  naturalSort,
+  readLabelPhoto,
+  safeCodeName,
+  scanDir,
+  ScanCancelledError,
+} from '../lib/barcode-split.js';
+import { DATA_DIR } from '../config.js';
 import { suggestDateFolder } from '../lib/barcode-naming.js';
 import { applyAdjust, applyRaw, buildLuts, encode, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
 import { edgeFallback } from '../lib/edge-fallback.js';
@@ -1802,6 +1810,96 @@ export function register(app, ctx) {
       } catch {
         res.status(404).json({ error: '无法生成预览' });
       }
+    })
+  );
+
+  /*
+   * 重读指定的条码照片：只跑解码 + OCR，不改任何文件。
+   *
+   * 核对页里偶尔有一组读歪了（少一位、没读到），以前只能整目录重扫一遍
+   * —— 几百张又要等好几分钟。这里让用户选中那几张单独重读。
+   */
+  app.post(
+    '/api/barcode/redecode',
+    asyncRoute(async (req, res) => {
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (!items.length) return res.status(400).json({ error: '没有要重读的条码照片' });
+      if (items.length > 50) return res.status(400).json({ error: '一次最多重读 50 张，请分批处理' });
+      const lang = String(req.body?.lang || '');
+
+      const out = [];
+      for (const it of items) {
+        const dir = String(it?.dir || '').trim();
+        const file = String(it?.file || '').trim();
+        if (!dir || !file) {
+          out.push({ dir, file, ok: false, error: '缺少目录或文件名' });
+          continue;
+        }
+        let abs;
+        try {
+          abs = fs.realpathSync(path.resolve(dir, file));
+        } catch {
+          out.push({ dir, file, ok: false, error: '文件不存在' });
+          continue;
+        }
+        // 只允许读传进来的目录里的文件，别让接口变成任意路径读取器
+        if (!isInside(dir, abs)) {
+          out.push({ dir, file, ok: false, error: '文件不在该目录内' });
+          continue;
+        }
+        try {
+          const parsed = await readLabelPhoto(abs, lang);
+          out.push({
+            dir,
+            file,
+            ok: true,
+            code: String(parsed?.code || ''),
+            candidates: Array.isArray(parsed?.candidates) ? parsed.candidates : [],
+            rawText: String(parsed?.rawText || ''),
+            barcodeText: String(parsed?.barcodeText || ''),
+            codeSource: String(parsed?.codeSource || ''),
+          });
+        } catch (err) {
+          out.push({ dir, file, ok: false, error: err?.message || '重读失败' });
+        }
+      }
+      res.json({ items: out });
+    })
+  );
+
+  /*
+   * 把条码照片移出源目录（data/barcode-trash）。
+   *
+   * 建好产品文件夹后，这张只用来读编码的照片就没用了；直接删太狠，
+   * 先挪到单独目录存着，误删还能捞回来。
+   * 不用 storage/trash：那个目录由图库回收站按数据库记录管理，
+   * 塞一张没登记的图进去会让两边的清空逻辑对不上。
+   */
+  app.post(
+    '/api/barcode/trash-file',
+    asyncRoute(async (req, res) => {
+      const dir = String(req.body?.dir || '').trim();
+      const file = String(req.body?.file || '').trim();
+      if (!dir || !file) return res.status(400).json({ error: '缺少目录或文件名' });
+      let abs;
+      try {
+        abs = fs.realpathSync(path.resolve(dir, file));
+      } catch {
+        return res.status(404).json({ error: '文件不存在' });
+      }
+      if (!isInside(dir, abs)) return res.status(400).json({ error: '文件不在该目录内' });
+
+      const destDir = path.join(DATA_DIR, 'barcode-trash');
+      await fsp.mkdir(destDir, { recursive: true });
+      const dest = path.join(destDir, `${Date.now()}-${path.basename(abs)}`);
+      try {
+        await fsp.rename(abs, dest);
+      } catch {
+        // 跨盘符 rename 会失败：复制后删源
+        await fsp.copyFile(abs, dest);
+        await fsp.unlink(abs);
+      }
+      res.json({ ok: true, movedTo: dest });
     })
   );
 }

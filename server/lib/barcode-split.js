@@ -42,8 +42,17 @@ DECODE_HINTS.set(DecodeHintType.POSSIBLE_FORMATS, [
  * 两种现场标签：
  *   - 白底送货单：拍照送货 / 送货单 / 主 SKU / PO 号
  *   - 黄色贴纸：SKU / PO / 中文名称 / 平台 / 座位（SKU 直接印完整编码，没有条码）
+ * OCR 常把字读花，所以放宽两处：
+ *   - 「送货单」允许中间夹 1~2 个错字（实测「照送甾单」）；
+ *   - PO 号里的字母 O 常被读成数字 0（实测「P02612030056」）。
  */
-const LABEL_TEXT_RE = /拍照送货|送货单|主\s*SKU|主SKU|中文名称|座位|PO\s*\d{8,}/i;
+const LABEL_TEXT_RE = /拍照送货|送.{0,2}单|主\s*SKU|主SKU|中文名称|座位|P[O0]\s*\d{6,}/i;
+
+/** 黄色占比达到这个比例才算面单（白底产品图实测 < 8%） */
+const YELLOW_MIN_RATIO = 0.08;
+
+/** 黄占比高到这个程度，基本就是整张黄纸面单：可作 OCR 读花时的旁证 */
+const YELLOW_STRONG_RATIO = 0.35;
 
 /** 完整编码（45661-Y01Y0001-QD08）本身就是强标签特征：条码可能拍不到，但编码会印在贴纸上 */
 const FULL_CODE_RE = /\d{4,6}(?:-[A-Z0-9]{2,}){2,}/;
@@ -268,8 +277,22 @@ export async function collectImages(dir) {
  *   - 严格档：正常曝光下的浅黄；
  *   - 宽松档：偏暗 / 偏灰的黄色（r、g 仍明显高于 b）；
  * 白底产品图的黄色占比实测都 < 8%，所以阈值保持 8%，避免把暖白背景误判成面单。
+ *
+ * 还有一类漏判：整张拍得很暗（欠曝）的面单，像素值只有 90/80/12，
+ * 连宽松档的 r > 110 都过不去，于是被当成产品图留在上一组里。
+ * 所以先按整图平均亮度做一次增益（最多 3 倍），把欠曝的照片拉回正常曝光再判定；
+ * 亮图增益为 1，判定结果与原规则一致。
  */
 export async function isBarcodeImage(abs) {
+  return (await yellowRatioOf(abs)) >= YELLOW_MIN_RATIO;
+}
+
+/**
+ * 黄色像素占比（0~1），带欠曝增益。与 isBarcodeImage 同一套判定，
+ * 只是把比例也交出去：占比很高（>= 0.35）时即便 OCR 把「送货单」读花，
+ * 也能作为面单的旁证，避免整张漏判。
+ */
+export async function yellowRatioOf(abs) {
   const { data, info } = await sharp(abs, { failOn: 'none' })
     .rotate()
     .resize(64, 64, { fit: 'inside' })
@@ -277,18 +300,26 @@ export async function isBarcodeImage(abs) {
     .raw()
     .toBuffer({ resolveWithObject: true });
   const channels = info.channels;
+  let sum = 0;
+  let pixels = 0;
+  for (let i = 0; i + channels <= data.length; i += channels) {
+    sum += (data[i] + data[i + 1] + data[i + 2]) / 3;
+    pixels++;
+  }
+  const mean = pixels ? sum / pixels : 0;
+  const gain = Math.min(3, Math.max(1, 96 / Math.max(1, mean)));
   let yellow = 0;
   let total = 0;
   for (let i = 0; i + channels <= data.length; i += channels) {
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
+    const r = Math.min(255, data[i] * gain);
+    const g = Math.min(255, data[i + 1] * gain);
+    const b = Math.min(255, data[i + 2] * gain);
     total++;
     const strict = r > 160 && g > 140 && b < 200 && r - b > 40 && g - b > 25 && r >= g - 15;
     const relaxed = r > 110 && g > 95 && b < 210 && r - b > 28 && g - b > 16 && r >= g - 22;
     if (strict || relaxed) yellow++;
   }
-  return total > 0 && yellow / total >= 0.08;
+  return total > 0 ? yellow / total : 0;
 }
 
 function localDate(d) {
@@ -455,14 +486,14 @@ function makeVariant(data, v) {
 
 /**
  * OCR 预处理三档：
- *   - base：常规彩色，2200px，速度快，适合字大、对焦准的面单；
+ *   - base：常规彩色，1800px，最快的一档，同时兼作「这张图到底有没有字」的探针；
  *   - sharp：灰度 + 自动对比 + 锐化，2800px。黄色贴纸上的主 SKU 字号很小，
  *     常规档经常把 44124 读成 404 / 4404；这一档在实测里能稳定读回 44124。
  *   - sharp2：3000px + 略强锐化，作为兜底；只有前两档都没拿到 5 位主 SKU 时才跑。
  * 结果统一交给 pickBestOcrParsed 择优，避免只靠某一档的偶然结果。
  */
 const OCR_VARIANTS = [
-  { tag: 'base', size: 2200, quality: 92, enhance: 'none' },
+  { tag: 'base', size: 1800, quality: 92, enhance: 'none', probe: true },
   { tag: 'sharp', size: 2800, quality: 95, enhance: 'default' },
   { tag: 'sharp2', size: 3000, quality: 95, enhance: 'sigma12', rescue: true },
 ];
@@ -473,29 +504,43 @@ function hasFiveDigitCode(list) {
 }
 
 /**
- * 读一张面单：一维码解码 + OCR 文字，两者互相补位。
- * Windows OCR 不认 EXIF 方向、小图识别率也差，所以先放大重编码；
- * 每个方向跑常规 + 增强两档（必要时再跑兜底档），拿到强结果就停。
+ * 这张图里到底有没有「字」。
+ *
+ * 黄筛会收进一堆黄色产品图（黄蓝塑料件、黄色包装），它们第一次 OCR 出来基本是空的：
+ * 实测 48 张误判图全是 0 字符，而 24 张真面单是 49~111 字符。
+ * 第一档就读不出字就不要继续 —— 每多跑一档 / 一个方向，就多起一个 PowerShell 进程。
  */
-async function readLabelPhoto(abs, lang) {
-  let barcodeText = '';
-  try {
-    const bc = await decodeBarcodeImage(abs);
-    if (bc) barcodeText = bc.text;
-  } catch {
-    /* 解码失败不阻塞 OCR */
-  }
+function hasLabelishText(text) {
+  const compact = String(text || '').replace(/\s+/g, '');
+  return compact.length >= 8 || /\d{4,6}/.test(compact);
+}
 
+/**
+ * 读一张面单：OCR 为主，一维码解码兜底。
+ *
+ * 顺序是「先便宜后昂贵」：
+ *   1. 第一档 OCR：读不出字 → 这就是产品图，立刻收工（不再转方向、不再加档、也不解码）；
+ *   2. 常规 + 增强档：拿到主 SKU / 完整编码就返回；
+ *   3. 全都不行才解一维码（全分辨率 9 变体，单张好几秒），解出的多半是 PO 号。
+ * Windows OCR 不认 EXIF 方向、小图识别率也差，所以先放大重编码再识别。
+ */
+export async function readLabelPhoto(abs, lang) {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tuku-barcode-'));
   const base = path.join(tmpDir, 'shot');
   let bestText = '';
   /** @type {Array<ReturnType<typeof parseBarcodeText>>} */
   const parsedList = [];
   try {
+    // 连续两个方向都读不出字 = 白底产品图：立刻收工，别再烧 6~10 个 OCR 进程
+    let blankAngles = 0;
     for (const angle of [0, 90, 180, 270]) {
+      /** 这个方向的探针档（第一档）读出来的字 */
+      let angleText = '';
       for (const v of OCR_VARIANTS) {
         // 兜底档只在还没拿到 5 位主 SKU 时才跑，正常面单少一次 OCR
         if (v.rescue && hasFiveDigitCode(parsedList)) continue;
+        // 这个方向的第一档就没字，后面更清晰的档也读不出来，直接跳过
+        if (v !== OCR_VARIANTS[0] && !hasLabelishText(angleText)) continue;
         const file = `${base}-${angle}-${v.tag}.jpg`;
         try {
           let pipe = sharp(abs, { failOn: 'none' })
@@ -516,18 +561,31 @@ async function readLabelPhoto(abs, lang) {
         await fsp.rm(file, { force: true });
         if (!r.ok) continue;
         const text = String(r.text || '');
+        if (v.probe) angleText = text;
         if (text.length > bestText.length) bestText = text;
-        const parsed = parseBarcodeText(text, barcodeText);
+        const parsed = parseBarcodeText(text, '');
         parsedList.push(parsed);
-        // 一维码 / 完整编码不需要再比，直接返回
+        // 完整编码不需要再比，直接返回
         if (parsed.codeSource === 'barcode' || parsed.codeSource === 'full') return parsed;
       }
+      if (!hasLabelishText(angleText)) {
+        // 有可能相机横着拍：给 90° 再试一次，两个方向都没字才认定是产品图
+        blankAngles += 1;
+        if (blankAngles >= 2) return parseBarcodeText(bestText);
+        continue;
+      }
+      blankAngles = 0;
       const best = pickBestOcrParsed(parsedList);
       if (best) return best;
       // 这一方向已经读到像样的文字（只是没有编码）就不必再转方向
       if (bestText.trim().length > 8) break;
     }
-    return pickBestOcrParsed(parsedList) || parseBarcodeText(bestText, barcodeText);
+    const ocrBest = pickBestOcrParsed(parsedList);
+    if (ocrBest?.code) return ocrBest;
+    // OCR 没给出编码：最后一招才是解码一维码，把内容并进候选（PO 号只做展示）
+    const bc = await decodeBarcodeImage(abs).catch(() => null);
+    if (bc?.text) return parseBarcodeText(bestText, bc.text);
+    return ocrBest || parseBarcodeText(bestText, '');
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -559,9 +617,11 @@ export async function scanDir(dir, { lang = '', onProgress, isCancelled } = {}) 
   await mapLimit(files, 6, async (f, i) => {
     throwIfCancelled();
     let barcode = false;
+    let yellow = 0;
     let reason = '';
     try {
-      barcode = await isBarcodeImage(f.abs);
+      yellow = await yellowRatioOf(f.abs);
+      barcode = yellow >= YELLOW_MIN_RATIO;
     } catch (err) {
       reason = String(err instanceof Error ? err.message : err).slice(0, 160);
     }
@@ -569,6 +629,7 @@ export async function scanDir(dir, { lang = '', onProgress, isCancelled } = {}) 
       name: f.rel,
       abs: f.abs,
       isBarcode: barcode,
+      yellow,
       code: '',
       codeSource: '',
       candidates: [],
@@ -607,8 +668,13 @@ export async function scanDir(dir, { lang = '', onProgress, isCancelled } = {}) 
       const hasSku =
         /^\d{4,6}(?:-|$)/.test(skuCode) ||
         (Array.isArray(parsed.candidates) && parsed.candidates.some((c) => /^\d{4,6}(?:-|$)/.test(String(c).trim())));
+      /**
+       * 黄纸占了大半张画面，本身就说明是面单：OCR 把「送货单」读花
+       * （实测「照送甾单」）时不该整张退回产品图，只要读到 4~6 位主 SKU 就留下。
+       */
+      const strongYellow = e.yellow >= YELLOW_STRONG_RATIO;
       // 黄色包装盒 / 黄色产品：既没有送货单字样，也没有 4~6 位主 SKU，退回产品图
-      if (!hasSku || (!decoded && !labelHint)) {
+      if (!hasSku || (!decoded && !labelHint && !strongYellow)) {
         e.isBarcode = false;
         e.code = '';
         e.codeSource = '';

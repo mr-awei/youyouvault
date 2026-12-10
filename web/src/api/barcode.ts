@@ -182,6 +182,36 @@ export const barcodeAPI = {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
 
+  /**
+   * 重读指定的条码照片：只跑解码 + OCR，不改文件。
+   * 核对页里某几张读歪了，用它单独重读，不必整目录重扫。
+   */
+  barcodeRedecode: (items: { dir: string; file: string }[], lang = '') =>
+    request<{
+      items: {
+        dir: string;
+        file: string;
+        ok: boolean;
+        code?: string;
+        candidates?: string[];
+        rawText?: string;
+        barcodeText?: string;
+        codeSource?: string;
+        error?: string;
+      }[];
+    }>('/api/barcode/redecode', {
+      method: 'POST',
+      body: JSON.stringify({ items, lang }),
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+
+  /** 把用不上的条码照片移出源目录（data/barcode-trash，可手动捞回） */
+  barcodeTrashFile: (dir: string, file: string) =>
+    request<{ ok: boolean; movedTo: string }>('/api/barcode/trash-file', {
+      method: 'POST',
+      body: JSON.stringify({ dir, file }),
+    }),
+
   /** 检查输出文件夹里的图片是否 1:1（eBay 构图要求） */
   barcodeRatio: (items: { code: string; dir: string; files?: string[] }[]) =>
     request<{ items: BarcodeRatioItemResult[] }>('/api/barcode/ratio', {

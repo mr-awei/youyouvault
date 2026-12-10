@@ -201,5 +201,5 @@
   "hb228edb8be95": "<b>Search by image</b>: CLIP semantics and DINOv2 instance matching run together, so the same object is still recognised from another angle, after cropping, or after colour grading.",
   "h60488908724c": "<b>Search by colour</b>: give one colour value, or build a palette from 2–3 colours — only photos where every one of those colours really appears in the frame rank at the top.",
   "hd4df45c7463e": "<b>Crop / rotate / grade / erase / annotate / AI upscale</b>: upscaling first works out whether it is looking at a photo, anime, product shot, screenshot, low-light frame or a noisy one, then picks the model and sharpening strength itself (anime goes through a dedicated anime 6B network, so line art is not rounded off).",
-  "h0f38c8218161": "TuKu 1.9.1 · Docs updated 2026-12-02 · Benchmarks are medians of 5 samples on Windows with a 20,000-asset library.<br>\n  Features and shortcuts follow the in-app <b>F1</b> tutorial, which this page tracks."
+  "hf76b5f458447": "TuKu 1.10.0 · Docs updated 2026-12-11 · Benchmarks are medians of 5 samples on Windows with a 20,000-asset library.<br>\n  Features and shortcuts follow the in-app <b>F1</b> tutorial, which this page tracks."
 }

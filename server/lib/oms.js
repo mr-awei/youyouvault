@@ -567,15 +567,23 @@ class OmsClient {
    * 按 5 位主 SKU 查完整编码。
    * 数据源改为「WMS → 视觉拍摄」页：/wms/qc/qcBillDetail/printList。
    * 这页表格里的「系统SKU」列才是当前要用的完整编码；旧 designProcess 页只用来补产品名。
+   *
+   * 必须是 POST + JSON body，不能写 GET + query：
+   * 该接口在后台只有 POST 映射，用 GET 请求会落到隔壁 `GET /qc/qcBillDetail/{iid}`
+   * （按 id 查单据），Spring 把 `printList` 当 iid 转 Long 直接报
+   * 「参数[iid]要求类型为 'java.lang.Long',但输入值为 'printList'」。
    */
   async findVisualShootingByMainSku(mainSku) {
     const sku = String(mainSku || '').trim();
     if (!sku) return { total: 0, rows: [] };
     const json = await this.request('/wms/qc/qcBillDetail/printList', {
-      method: 'GET',
-      params: { pageNum: '1', pageSize: '50', mainSkuId: sku },
+      method: 'POST',
+      data: { pageNum: 1, pageSize: 50, mainSkuId: sku },
     });
-    const rows = uniqueSalesSkus(json?.rows);
+    const list = Array.isArray(json?.rows) ? json.rows : Array.isArray(json?.data?.rows) ? json.data.rows : null;
+    // 结构不对就别当“查不到”处理：0 行会让前端以为 OMS 里没这个编码，掩盖真正的接口问题
+    if (!list) throw new Error('OMS 视觉拍摄接口返回结构异常');
+    const rows = uniqueSalesSkus(list);
     return { total: rows.length, rows };
   }
 

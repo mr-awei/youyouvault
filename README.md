@@ -1,6 +1,6 @@
 # 图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.9.1-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.10.0-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-下载与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#7-架构与数据流)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#9-常用命令)
@@ -53,7 +53,7 @@ Windows 桌面端（Electron）＋ 本地服务（Node）＋ Web UI，同一套�
 每个 Release 说明里都带有该安装包的 **SHA256**，下载后先核对：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.9.1.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.10.0.exe SHA256
 ```
 
 输出的哈希与 Release 说明里的一致才可以安装；不一致说明下载不完整或被替换，请重新下载。
@@ -206,6 +206,9 @@ flowchart LR
   - 白平衡精调的大图走本地预览缓存（按文件修改时间失效，原图改过不会读到旧图），当前张加载完会预取前后两张，翻页基本秒开；直方图直接复用大图的取样，不再重复请求同一张 1600px
   - 白平衡写回后，列表里的缩略图会立刻换成处理后的颜色（缓存带版本号，不会停在旧图）
   - 产品名与编码写入标签
+  - 条码照判定分两道：先按黄色像素占比筛候选（阈值 8%，欠曝图先按整图亮度做增益），候选再逐张读面单文字认 4~6 位主 SKU / 送货单字样 / 完整编码；整张黄纸占画面 35% 以上时，即便「送货单」被 OCR 读花（实测读成「照送甾单」）也照样保留，读不出主 SKU 的黄色产品图退回产品图
+  - 条码照拍暗（欠曝）或被挡住没被自动认出来时，在核对步骤从产品缩略图里勾选它，点「识别为条码并拆分」：读出编码后单独成组，同一组里排在它后面的产品图一起归到新组；已经建过文件夹也能拆，拆完「创建文件夹」这一步自动作废，回第 4 步重建一次即可（不用重新扫描）
+  - 手动调整分组（移入其它组 / 新建组）同理：已复制的文件夹按旧分组落的盘，改完分组就作废，回第 4 步重建，免得入库 / 上传拿旧目录去对新分组
   - 工作报表可「复制成可直接粘进 Excel 的表格」
 - **移动 / 手工上传**：支持把已入库图片移动到指定编码目录、手工选择文件夹补传
 
@@ -546,15 +549,15 @@ Get-Content release-build\release-body.md
 # 2 全量验证
 npm run verify
 # 3 提交
-git add -A && git commit -m "release: v1.9.1"
+git add -A && git commit -m "release: v1.10.0"
 # 4 打 tag 并推送（CI 会自动构建、生成 SHA256、发 Release）
-git tag v1.9.1
+git tag v1.10.0
 git push origin main --tags
 ```
 
 - tag 必须是 `v` + 版本号，且与 `package.json` 一致
 - CI 成功后 `/releases/latest` 就是这一版；客户端自动更新从这里取
-- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.9.1`
+- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.10.0`
 - `workflow_dispatch` 只能出 `rolling` 预发布，不能代替正式 tag
 
 ### 11.5 热更

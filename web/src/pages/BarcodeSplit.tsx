@@ -23,6 +23,7 @@ import { IconArrowUpRight, IconBarcode, IconCopy, IconFolder, IconRefresh } from
 import { getApiToken } from '../api/core';
 import { useLicense } from '../app/LicenseGate';
 import { buildWorkReportTable } from '../lib/work-report-table';
+import { splitGroupsAtBarcodes, type BarcodeHit } from '../lib/barcode-group-split';
 import { confirmDialog } from '../components/Dialogs';
 import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
 import { subscribeEvents } from '../events';
@@ -62,6 +63,22 @@ interface UploadOutcome {
   skipped: number;
   shootCount: number;
   message: string;
+  /** 记录下这次用的编码与记录名称，失败后要能原样（或改名）重试 */
+  sku?: string;
+  expectedName?: string;
+  /** 后台 displayName：名称不一致时用它预填「改成后台名称重试」 */
+  omsName?: string;
+}
+
+/** 秒 → 「2分14秒」/「43秒」：扫描要跑几分钟，'134s' 看着像进度卡住了 */
+function fmtElapsedCn(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return r ? `${m}分${r}秒` : `${m}分`;
+  const h = Math.floor(m / 60);
+  return `${h}小时${m % 60}分`;
 }
 
 /**
@@ -198,6 +215,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     elapsedMs: number;
   } | null>(null);
   const scanIdRef = useRef('');
+  /**
+   * 本次扫描的图片总数（filter 阶段推的 total 才是全目录张数）。
+   * ocr 阶段的 total 只是「条码照张数」，两个数放一起显示，
+   * 用户才不会觉得「19/77」和核对页的「267 张」对不上。
+   */
+  const scanImagesRef = useRef(0);
   /** 用户是否手动改过拍摄日期：改过就不再被扫描结果的建议日期覆盖 */
   const dateTouchedRef = useRef(false);
   const [cancelling, setCancelling] = useState(false);
@@ -268,6 +291,21 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const [cfgOpen, setCfgOpen] = useState(true);
   /** 手动分组：当前勾选的图片（相对源目录） */
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
+  /**
+   * 吸顶：十步流程条钉在最上面，下面的工具条 / 手动分组面板钉在它下面。
+   * 流程条会换行（窄窗口、长标题），高度不是常数，所以实测一次高度再喂给下面的 top。
+   */
+  const stepBarRef = useRef<HTMLDivElement | null>(null);
+  const [stepBarH, setStepBarH] = useState(0);
+  useEffect(() => {
+    const el = stepBarRef.current;
+    if (!el) return;
+    const sync = () => setStepBarH(Math.round(el.getBoundingClientRect().height));
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const [moveTarget, setMoveTarget] = useState('ungrouped');
   /** 直接生成报表 / 上传：用户选一个「包含若干产品文件夹」的目录（支持多级嵌套） */
   const [manualDir, setManualDir] = useState('');
@@ -382,6 +420,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     const off = subscribeEvents('barcode-scan', (d) => {
       const p = d as { scanId?: string; phase?: string; done?: number; total?: number; elapsedMs?: number };
       if (!p?.scanId || p.scanId !== scanIdRef.current) return;
+      // 只有 filter 阶段的 total 是「全目录图片数」，记下来给 ocr 阶段做分母说明
+      if (p.phase === 'filter' && Number(p.total)) scanImagesRef.current = Number(p.total);
       setScanProgress({
         phase: String(p.phase || ''),
         done: Number(p.done) || 0,
@@ -498,6 +538,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     });
     if (target === 'new') setEdits((prev) => [...prev, { code: '', skip: false }]);
     setSelectedFiles([]);
+    // 分组变了，已复制的文件夹就作废：不然后面入库 / 上传会拿旧目录去对新分组
+    if (invalidateBuiltFolders()) {
+      onToast('分组已改：回第 4 步「创建文件夹」重建一次即可，不用重新扫描', 'info');
+    }
   };
 
   /** 取手动目录里各 SKU 的 OMS 产品名；查不到就留空，不阻塞 Excel/上传 */
@@ -619,6 +663,20 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     // 裁切台是独立弹层，不关掉的话它还挂着上一批的路径，保存会写回已经不存在的目录
     setCropStudioOpen(false);
     setCropStudioItems([]);
+  };
+
+  /**
+   * 分组改了（移图 / 拆出条码组）之后，已经复制出来的文件夹是按旧分组落的盘，
+   * applied.results 的 sourceIndex 也和新的组序对不上，入库 / 上传会拿错目录。
+   * 这里只作废「创建文件夹」这一步，让用户回第 4 步重建一次——不用重新扫描。
+   * @returns 是否真的作废了：没建过文件夹时返回 false，调用方不必提示
+   */
+  const invalidateBuiltFolders = () => {
+    if (!applied && !Object.keys(builtGroups).length) return false;
+    setApplied(null);
+    setBuiltGroups({});
+    resetDownstream();
+    return true;
   };
 
   /**
@@ -770,6 +828,239 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     await runOmsQuery(skus, skuOf);
   };
 
+  /** 勾选的条码照片（key = 小写目录|文件名）：用于批量「重试读取 SKU」 */
+  const [reSkuSel, setReSkuSel] = useState<Set<string>>(new Set());
+  const [reSkuBusy, setReSkuBusy] = useState(false);
+  const pickKey = (d: string, f: string) => `${d.toLowerCase()}|${f}`;
+
+  /**
+   * 重读选中的条码照。
+   * 以前某几张读歪了只能整目录重扫（几百张要等几分钟），这里只跑选中的那几张。
+   */
+  const retrySku = async () => {
+    if (!scan || reSkuBusy || !reSkuSel.size) return;
+    const items = [...reSkuSel].map((k) => {
+      const cut = k.lastIndexOf('|');
+      return { dir: k.slice(0, cut), file: k.slice(cut + 1) };
+    });
+    setReSkuBusy(true);
+    try {
+      const r = await api.barcodeRedecode(items);
+      const hits = new Map(r.items.filter((x) => x.ok).map((x) => [x.file, x]));
+      // 用旧 groups 的索引对齐 edits（条码文件名不变，索引就不会错位）
+      const nextGroups = scan.groups.map((g) => {
+        const hit = hits.get(g.barcodeFile);
+        if (!hit) return g;
+        return {
+          ...g,
+          code: hit.code || g.code,
+          candidates: hit.candidates?.length ? hit.candidates : g.candidates,
+          rawText: hit.rawText || g.rawText,
+          barcodeText: hit.barcodeText || g.barcodeText,
+        };
+      });
+      const nextEdits = edits.map((e, i) => {
+        const g = scan.groups[i];
+        const hit = g ? hits.get(g.barcodeFile) : undefined;
+        if (!hit?.code) return e;
+        return {
+          ...e,
+          code: hit.code,
+          // 主 SKU 兜底：候选里第一个 5 位数
+          mainSku: e.mainSku || (hit.candidates || []).find((c) => c.length === 5) || e.mainSku,
+        };
+      });
+      setScan({ ...scan, groups: nextGroups });
+      setEdits(nextEdits);
+      setReSkuSel(new Set());
+      // 只 OCR 出几行字、没给出编码的不算「读到」：那多半还是拍糊了
+      const got = [...hits.values()].filter((x) => x.code).length;
+      onToast(
+        got
+          ? `已重读 ${items.length} 张，${got} 张读到了编码（有值才覆盖原编码）`
+          : `已重读 ${items.length} 张，仍然没读到编码：多半是照片糊了或面单被压住，建议重拍`,
+        got ? 'info' : 'error'
+      );
+    } catch (err) {
+      onToast((err as Error).message || '重读失败', 'error');
+    } finally {
+      setReSkuBusy(false);
+    }
+  };
+
+  /** 正在「建夹并删条码图」的那一组 */
+  const [buildBusyIdx, setBuildBusyIdx] = useState<number | null>(null);
+  /**
+   * 单独建过夹的条码照（key = 条码文件名，值 = 输出文件夹）。
+   * 这一组仍留在列表里：applied.results 的 sourceIndex 靠 scan.groups / edits 的位置对齐，
+   * 从中间删一条会让后面的索引全部错位（上传时会拿错产品名）。
+   */
+  const [builtGroups, setBuiltGroups] = useState<Record<string, string>>({});
+
+  /** 正在「把选中的产品图当条码重读」 */
+  const [splitBusy, setSplitBusy] = useState(false);
+
+  /**
+   * 把选中的产品图当条码照片重读，拆成新组。
+   *
+   * 现场偶尔有送货单拍得很暗（欠曝）或者被挡住半张，自动判黄没认出来，
+   * 这张条码照就留在了上一个产品的图里，后面那批产品也跟着并进了同一组。
+   * 这里允许用户直接在上一个产品的缩略图里把那几张挑出来：读出编码后，
+   * 该图成为新组的条码照片，它后面（同一组里）的产品图一起归到新组，
+   * 跟现场「先拍条码、再拍产品」的顺序完全一致。
+   *
+   * 已经建过文件夹也照样允许拆：旧文件夹留在磁盘上不动，只把「已创建」这一步作废，
+   * 提示用户回第 4 步重建一次（不用重新扫描——重扫会把刚调好的分组全丢掉）。
+   */
+  const recognizeSelectedAsBarcode = async () => {
+    if (!scan || splitBusy || !selectedFiles.length) return;
+    // 只处理产品图；条码照片有自己的「重试读取 SKU」，未分组的图不在这里动
+    const inGroup = new Set(scan.groups.flatMap((g) => g.files));
+    const items = selectedFiles.filter((f) => inGroup.has(f)).map((f) => ({ dir: scan.dir, file: f }));
+    if (!items.length) {
+      onToast('选中的不是产品图：条码照片请用工具栏的「重试读取 SKU」', 'error');
+      return;
+    }
+    setSplitBusy(true);
+    try {
+      const r = await api.barcodeRedecode(items);
+      const hits = new Map<string, BarcodeHit>();
+      for (const x of r.items) {
+        if (!x.ok || !x.code) continue;
+        hits.set(x.file, {
+          code: x.code,
+          candidates: x.candidates,
+          rawText: x.rawText,
+          barcodeText: x.barcodeText,
+        });
+      }
+      if (!hits.size) {
+        onToast(`读了 ${items.length} 张，都没认出编码：多半是照片糊了或面单被挡住，换一张再试`, 'error');
+        return;
+      }
+      // 新组通常只读到 5 位主 SKU，记下来方便随后查 OMS 补完整编码
+      const mainSkuOf = (hit: { code: string; candidates?: string[] }) =>
+        (hit.candidates || []).find((c) => c.length === 5) || String(hit.code || '').match(/^(\d{4,6})/)?.[1] || '';
+      const split = splitGroupsAtBarcodes(scan.groups, edits, hits, (hit) => ({
+        code: hit.code || '',
+        skip: false,
+        mainSku: mainSkuOf(hit),
+      }));
+      const groups = split.groups;
+      const nextEdits = split.edits;
+      // 条码照正好是该组第一张时，原组会变成没有产品图的空组：给个提示，跟自动分组的说法一致
+      for (const g of groups) {
+        if (!g.files.length && !g.warnings.some((w) => w.code === 'empty' || w.code === 'consecutive')) {
+          g.warnings.push({ code: 'empty', text: '这一组没有产品图' });
+        }
+      }
+      setScan((prev) =>
+        prev ? { ...prev, groups, barcodeCount: prev.barcodeCount + hits.size } : prev
+      );
+      setEdits(nextEdits);
+      setSelectedFiles([]);
+      // 新组通常只读到 5 位主 SKU，顺手查一次 OMS 把完整编码 / 产品名补上。
+      // 只查新组：byIndex 里没有的索引会拿到空串，原组的编辑不受影响。
+      const byIndex = new Map(
+        split.created.map((c) => [c.index, mainSkuOf(hits.get(c.file) || { code: c.code })])
+      );
+      const createdSkus = [...new Set([...byIndex.values()].filter((s) => /^\d{4,6}$/.test(s)))];
+      if (omsLoggedIn && createdSkus.length) void runOmsQuery(createdSkus, (i) => byIndex.get(i) || '');
+      const missed = items.length - hits.size;
+      // 拆出新组等于改了分组：旧文件夹按旧组序落的盘，作废让用户回第 4 步重建
+      const rebuilt = invalidateBuiltFolders();
+      onToast(
+        (missed
+          ? `已拆出 ${hits.size} 组，还有 ${missed} 张没认出编码（仍留在原组）`
+          : `已拆出 ${hits.size} 组：条码图从原组移出，它后面的产品图一起归到新组`) +
+          (rebuilt ? '；分组变了，回第 4 步「创建文件夹」重建一次即可，不用重新扫描' : ''),
+        'info'
+      );
+    } catch (err) {
+      onToast((err as Error).message || '识别失败', 'error');
+    } finally {
+      setSplitBusy(false);
+    }
+  };
+
+  /**
+   * 单个分组：编码完整时直接建文件夹，然后把条码照片移进回收站。
+   * 条码照片只用来读编码，建好夹就没用了；删掉之前先放回收站，误删能捞回来。
+   */
+  const buildOneFolder = async (i: number) => {
+    if (!scan || buildBusyIdx !== null) return;
+    const g = scan.groups[i];
+    if (!g) return;
+    const edit = edits[i] || { code: g.code, skip: false };
+    const code = String(edit.code || g.code || '').trim();
+    if (!isFullCode(code)) {
+      onToast('编码还不完整，先在编码框里补全再建夹', 'error');
+      return;
+    }
+    if (!g.files.length) {
+      onToast('这一组没有产品图，不用建夹', 'error');
+      return;
+    }
+    if (!rootDir.trim()) {
+      onToast('先在「来源与输出」里选输出根目录', 'error');
+      return;
+    }
+    setBuildBusyIdx(i);
+    try {
+      const result = await api.barcodeApply({
+        dir: scan.dir,
+        root: rootDir.trim(),
+        date: date || localToday(),
+        dateFolder: dateFolder.trim() || date || localToday(),
+        groups: [{ code, files: g.files, productName: edit.productName, mainSku: edit.mainSku }],
+        importToLibrary: false,
+        cleanStale: false,
+      });
+      const row = result.results[0];
+      const folder = row?.folder || '';
+      if (!folder) {
+        const why = row?.errors?.[0]?.error || '没有复制出任何文件';
+        onToast(`建夹失败：${why}`, 'error');
+        return;
+      }
+      // 后面的 1:1 检查 / 编号 / 入库 / 上传都只认 applied.results，单个建夹也要并进去，
+      // 否则这一组虽然落到磁盘上，流程里却看不见它
+      setApplied((prev) => ({
+        ...(prev || result),
+        results: [
+          ...(prev?.results || []).filter((x) => x.folder !== folder),
+          { ...row, sourceIndex: i },
+        ],
+        totalCopied: (prev?.totalCopied || 0) + (result.totalCopied || 0),
+      }));
+      setBuiltGroups((prev) => ({ ...prev, [g.barcodeFile]: folder }));
+      setReSkuSel((prev) => {
+        const next = new Set(prev);
+        next.delete(pickKey(scan.dir, g.barcodeFile));
+        return next;
+      });
+      resetDownstream();
+      let moved = true;
+      try {
+        await api.barcodeTrashFile(scan.dir, g.barcodeFile);
+      } catch {
+        // 文件被占用/权限不足时不该让「已建夹」变成「建夹失败」
+        moved = false;
+      }
+      onToast(
+        `已建夹 ${code}（${folder}）` +
+          (moved
+            ? '，条码照片已移出源目录（data\\barcode-trash 可找回）'
+            : '；条码照片没能移出源目录，稍后手动删即可'),
+        'info'
+      );
+    } catch (err) {
+      onToast((err as Error).message || '建夹失败', 'error');
+    } finally {
+      setBuildBusyIdx(null);
+    }
+  };
+
   const runScan = async () => {
     if (!srcDir.trim()) {
       onToast(i18n.t('k9dca789e'), 'error');
@@ -777,6 +1068,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
     const scanId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     scanIdRef.current = scanId;
+    scanImagesRef.current = 0;
     setScanning(true);
     setScanProgress({ phase: 'start', done: 0, total: 0, elapsedMs: 0 });
     setCancelling(false);
@@ -784,6 +1076,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setScan(null);
     setEdits([]);
     setApplied(null);
+    setBuiltGroups({});
     // 重新扫描后下游全部作废，避免拿旧文件夹/旧编号继续走
     resetDownstream();
     setStepOverride(null);
@@ -941,6 +1234,62 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   };
 
   /**
+   * 单个文件夹上传：把结果整理成 UI 状态。
+   * 队列和「重试失败项」共用同一条路径，重试才不需要复制一遍 try/catch。
+   */
+  const uploadOne = async (
+    folder: string,
+    sku: string,
+    expectedName: string
+  ): Promise<{ outcome: UploadOutcome; failedParts: number }> => {
+    try {
+      if (!isFullCode(sku)) {
+        return {
+          outcome: {
+            state: 'error',
+            uploaded: 0,
+            skipped: 0,
+            shootCount: 0,
+            message: '缺少完整编码，未上传到 OMS',
+            sku,
+            expectedName,
+          },
+          failedParts: 0,
+        };
+      }
+      const res = await api.omsProductUpload({ sku, dir: folder, expectedName });
+      const { outcome, failedParts } = describeUpload(res);
+      return { outcome: { ...outcome, sku, expectedName }, failedParts };
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      const isMismatch = e.code === 'name_mismatch';
+      let omsName = '';
+      if (isMismatch) {
+        // 409 的 body 里有后台名，但 ApiError 只透传 message/code；
+        // 再 lookup 一次拿到 displayName，用户点「改成后台名称重试」时能直接回填
+        try {
+          omsName = String((await api.omsProductLookup(sku))?.displayName || '');
+        } catch {
+          /* 查不到就让用户自己填 */
+        }
+      }
+      return {
+        outcome: {
+          state: isMismatch ? 'mismatch' : 'error',
+          uploaded: 0,
+          skipped: 0,
+          shootCount: 0,
+          message: e.message,
+          sku,
+          expectedName,
+          omsName,
+        },
+        failedParts: 0,
+      };
+    }
+  };
+
+  /**
    * 保存后自动核对 OMS 名称并上传：名称一致才传，不一致写红色状态并停止该 SKU。
    * 不弹二次确认；用户点主按钮「保存 / 入库 / 上传」即视为同意这一步。
    */
@@ -992,34 +1341,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       };
       setUploads((prev) => ({ ...prev, [r.folder]: base }));
       try {
-        if (!isFullCode(code)) {
-          throw Object.assign(new Error('缺少完整编码，未上传到 OMS'), { code: 'no_full_code' });
-        }
         // 没填产品名也照传：后端会退回 OMS 后台名称，只在两边都能拿到名字时才核对
-        const res = await api.omsProductUpload({
-          sku: code,
-          dir: r.folder,
-          expectedName,
-        });
-        const { outcome, failedParts } = describeUpload(res);
-        uploadedTotal += res.uploaded;
-        if (failedParts) failed += 1;
+        const { outcome, failedParts } = await uploadOne(r.folder, code, expectedName);
+        if (outcome.state === 'uploaded' || outcome.state === 'skipped') uploadedTotal += outcome.uploaded;
+        if (outcome.state === 'mismatch') mismatch += 1;
+        else if (outcome.state === 'error' || failedParts) failed += 1;
         setUploads((prev) => ({ ...prev, [r.folder]: outcome }));
-      } catch (err) {
-        const e = err as Error & { code?: string };
-        const isMismatch = e.code === 'name_mismatch';
-        if (isMismatch) mismatch += 1;
-        else failed += 1;
-        setUploads((prev) => ({
-          ...prev,
-          [r.folder]: {
-            state: isMismatch ? 'mismatch' : 'error',
-            uploaded: 0,
-            skipped: 0,
-            shootCount: 0,
-            message: e.message,
-          },
-        }));
       } finally {
         done += 1;
         setUploadProgress({ done, total: pending.length });
@@ -1028,11 +1355,70 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     return { uploadedTotal, mismatch, failed, skippedFolders };
   };
 
+  /** 名称不一致时，用户在行内改的名字（key = 文件夹绝对路径） */
+  const [nameFix, setNameFix] = useState<Record<string, string>>({});
+
+  /** 上传失败/名称不一致的文件夹：用于「重试失败项」按钮与计数 */
+  const failedUploadFolders = (applied?.results || []).filter((r) => {
+    const u = uploads[r.folder];
+    return !!u && (u.state === 'mismatch' || u.state === 'error');
+  });
+
+  /**
+   * 重试单个文件夹。
+   * 名称不一致时不必回第 3 步改产品名：直接在行内改成后台认的名字再传一次。
+   */
+  const retryUpload = async (folder: string, nameOverride?: string) => {
+    const r = applied?.results.find((x) => x.folder === folder);
+    const idx = r?.sourceIndex ?? -1;
+    const prev = uploads[folder];
+    const code = String(edits[idx]?.code || scan?.groups[idx]?.code || r?.code || prev?.sku || '').trim();
+    const expectedName = String(
+      nameOverride ?? nameFix[folder] ?? prev?.expectedName ?? edits[idx]?.productName ?? ''
+    ).trim();
+    setUploads((p) => ({
+      ...p,
+      [folder]: {
+        state: 'uploading',
+        uploaded: 0,
+        skipped: 0,
+        shootCount: 0,
+        message: '正在上传…',
+        sku: code,
+        expectedName,
+      },
+    }));
+    const { outcome } = await uploadOne(folder, code, expectedName);
+    setUploads((p) => ({ ...p, [folder]: outcome }));
+    if (outcome.state === 'uploaded' || outcome.state === 'skipped') {
+      onToast('已按新名称重新上传成功', 'info');
+      setNameFix((p) => {
+        const next = { ...p };
+        delete next[folder];
+        return next;
+      });
+    }
+  };
+
+  /** 重试所有失败项（串行，和首次上传一样逐夹跑） */
+  const retryAllFailed = async () => {
+    const list = [...failedUploadFolders];
+    if (!list.length) return;
+    setUploadProgress({ done: 0, total: list.length });
+    let done = 0;
+    for (const r of list) {
+      await retryUpload(r.folder);
+      done += 1;
+      setUploadProgress({ done, total: list.length });
+    }
+  };
+
   /**
    * 待补项：只是提示，不挡后续步骤（产品名可以到上传前再补）。
    * codeIssues 才是真缺资料——没编码 / 没产品图，创建文件夹这一步做不了。
+   * 带上组下标：底栏点一下就跳到那一组，几百组时不用自己翻。
    */
-  const flowIssues: string[] = [];
+  const flowIssues: { index: number; text: string }[] = [];
   const codeIssues: string[] = [];
   if (scan) {
     scan.groups.forEach((g, i) => {
@@ -1041,27 +1427,42 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       const code = (edit?.code ?? g.code ?? '').trim();
       const full = isFullCode(code);
       if (!code) {
-        flowIssues.push(`#${i + 1} 没有编码`);
+        flowIssues.push({ index: i, text: `#${i + 1} 没有编码` });
         codeIssues.push(`#${i + 1} 没有编码`);
       } else if (!full) {
-        flowIssues.push(`#${i + 1} 未选完整编码（当前 ${code}）`);
+        flowIssues.push({ index: i, text: `#${i + 1} 未选完整编码（当前 ${code}）` });
         codeIssues.push(`#${i + 1} 未选完整编码（当前 ${code}）`);
       }
-      if (!String(edit?.productName || '').trim()) flowIssues.push(`#${i + 1} 产品名为空`);
+      if (!String(edit?.productName || '').trim()) {
+        flowIssues.push({ index: i, text: `#${i + 1} 产品名为空` });
+      }
       if (!g.files.length) {
-        flowIssues.push(`#${i + 1} 没有产品图`);
+        flowIssues.push({ index: i, text: `#${i + 1} 没有产品图` });
         codeIssues.push(`#${i + 1} 没有产品图`);
       }
       if (!full && (edit?.omsState === 'empty' || edit?.omsState === 'error')) {
-        flowIssues.push(`#${i + 1} OMS 没查到完整编码 / 查询失败`);
+        flowIssues.push({ index: i, text: `#${i + 1} OMS 没查到完整编码 / 查询失败` });
         codeIssues.push(`#${i + 1} OMS 没查到完整编码 / 查询失败`);
       }
       if (!full && edit?.omsState === 'multiple') {
-        flowIssues.push(`#${i + 1} 有多个候选未选择完整编码`);
+        flowIssues.push({ index: i, text: `#${i + 1} 有多个候选未选择完整编码` });
         codeIssues.push(`#${i + 1} 有多个候选未选择完整编码`);
       }
     });
   }
+
+  /** 编号步骤：所有文件夹一共选了多少张（底栏常驻显示，滚到哪都看得到） */
+  const totalNumberPicks = Object.values(numberPicks).reduce((n, list) => n + (list?.length || 0), 0);
+
+  /** 点底栏的待补项后高亮那一组：几百组里直接定位，不用自己翻 */
+  const [flashIndex, setFlashIndex] = useState<number | null>(null);
+  const jumpToGroup = (index: number) => {
+    const el = document.getElementById(`barcode-group-${index}`);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setFlashIndex(index);
+    window.setTimeout(() => setFlashIndex((cur) => (cur === index ? null : cur)), 2000);
+  };
 
   const buildGroups = () =>
     scan
@@ -2566,13 +2967,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
             <span className="spin" />
             <b style={{ fontSize: 12.5 }}>
               {scanProgress?.phase === 'ocr' && scanProgress.total
-                ? `正在识别条码 ${scanProgress.done}/${scanProgress.total} 张`
+                ? // 这里只是「黄筛候选」张数，等于产品数：面单少于候选，读不出字的会退回产品图
+                  `正在核对候选照片 ${scanProgress.done}/${scanProgress.total} 张${
+                    scanImagesRef.current ? `（全目录 ${scanImagesRef.current} 张图片）` : ''
+                  }`
                 : scanProgress?.phase === 'filter'
-                  ? `正在判断条码照片 ${scanProgress.done}/${scanProgress.total} 张`
+                  ? `正在粗筛候选照片 ${scanProgress.done}/${scanProgress.total} 张`
                   : i18n.t('k84b58f99')}
             </b>
             <span className="hint">
-              已用 {Math.max(elapsed, Math.round((scanProgress?.elapsedMs || 0) / 1000))}s
+              已用 {fmtElapsedCn(Math.max(elapsed, Math.round((scanProgress?.elapsedMs || 0) / 1000)))}
             </span>
             <button className="btn ghost sm" onClick={() => void cancelScan()} disabled={cancelling}>
               {cancelling ? '正在停止…' : '停止扫描'}
@@ -2595,6 +2999,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 }}
               />
             </div>
+            {scanProgress?.phase === 'ocr' && (
+              <span className="hint" style={{ flexBasis: '100%' }}>
+                候选只是「看着偏黄」的图，黄色产品也会被收进来；逐张读面单文字后，读不出字的会自动退回产品图，
+                所以这里的张数不是产品数。
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -2609,12 +3019,22 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         const prevStep = curIdx > 0 ? STEP_DEFS[curIdx - 1] : undefined;
         return (
           <div
+            ref={stepBarRef}
             style={{
               display: 'flex',
               gap: 8,
               alignItems: 'center',
               flexWrap: 'wrap',
-              marginBottom: 10,
+              // 吸顶：滚到上面就钉住，回到原位后自然恢复滚动
+              position: 'sticky',
+              top: 0,
+              zIndex: 30,
+              background: 'var(--bg)',
+              paddingTop: 8,
+              paddingBottom: 8,
+              marginTop: -8,
+              marginBottom: 6,
+              borderBottom: '1px solid var(--border)',
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
@@ -3008,31 +3428,57 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
 
       {scan && (
         <>
-          <div className="toolbar">
-            <span style={{ color: 'var(--muted)', fontSize: 12 }}>{i18n.t('k59115b55')}</span>
-            <span className="hint">
-              {i18n.t('kfda2afc6', {
-                p0: scan.total,
-                p1: scan.groups.length,
-                p2: scan.ungrouped.length,
-              })}
-            </span>
-            <button className="btn sm" onClick={queryOms} disabled={omsQuerying || scanning}>
-              {omsQuerying ? i18n.t('ka9119608') : i18n.t('k78d29635')}
-            </button>
-            <span className="hint" style={{ marginLeft: 'auto' }}>
-              {i18n.t('k0600844a')}
-            </span>
-          </div>
+          {/* 工具条 + 手动分组面板：跟十步流程条一起吸顶，滚到哪个组都能看到「已选 N 张」和操作按钮 */}
+          <div
+            style={{
+              position: 'sticky',
+              top: stepBarH,
+              zIndex: 25,
+              background: 'var(--bg)',
+              paddingTop: 6,
+              marginTop: -6,
+            }}
+          >
+            <div className="toolbar">
+              <span style={{ color: 'var(--muted)', fontSize: 12 }}>{i18n.t('k59115b55')}</span>
+              <span className="hint">
+                {i18n.t('kfda2afc6', {
+                  p0: scan.total,
+                  p1: scan.groups.length,
+                  p2: scan.ungrouped.length,
+                })}
+              </span>
+              <button className="btn sm" onClick={queryOms} disabled={omsQuerying || scanning}>
+                {omsQuerying ? i18n.t('ka9119608') : i18n.t('k78d29635')}
+              </button>
+              {/* 读歪的那几张：勾上单独重读，不必整目录重扫 */}
+              {reSkuSel.size > 0 && (
+                <button className="btn sm primary" onClick={() => void retrySku()} disabled={reSkuBusy}>
+                  {reSkuBusy ? '正在重读…' : `重试读取 SKU（${reSkuSel.size}）`}
+                </button>
+              )}
+              <span className="hint" style={{ marginLeft: 'auto' }}>
+                {i18n.t('k0600844a')}
+              </span>
+            </div>
 
-          {/* 手动分组：条码过明过暗识别失败、或自动分组切错时，用户自己勾选图片改归属。
-              编号步骤的缩略图被「选前五张」占用，这里再摆一套只会点错，先藏起来 */}
-          {currentKey !== 'number' && (
-            <div className="card" style={{ marginBottom: 12 }}>
+            {/* 手动分组：条码过明过暗识别失败、或自动分组切错时，用户自己勾选图片改归属。
+                编号步骤的缩略图被「选前五张」占用，这里再摆一套只会点错，先藏起来 */}
+            {currentKey !== 'number' && (
+              <div
+                className="card"
+                style={{
+                  marginBottom: 12,
+                  // 吸顶卡片必须是实底，否则下面的分组会透上来
+                  background: 'var(--solid-panel)',
+                  boxShadow: '0 10px 24px rgba(0, 0, 0, 0.25)',
+                }}
+              >
               <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
                 <b style={{ fontSize: 13 }}>手动调整分组</b>
                 <span className="hint">
                   点下面的产品缩略图勾选（可多选），再选择目标组移入；条码照片本身不参与移动。
+                  某张图其实是没被认出来的条码照（拍暗/被挡），勾上后点「识别为条码并拆分」。
                 </span>
                 <span className="hint" style={{ marginLeft: 'auto' }}>
                   已选 {selectedFiles.length} 张
@@ -3075,6 +3521,15 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 >
                   新建分组并移入
                 </button>
+                {/* 条码照没被自动认出来（拍暗/被挡）时，直接从别的产品图里挑出来重读并拆组 */}
+                <button
+                  className="btn sm"
+                  disabled={!selectedFiles.length || splitBusy}
+                  onClick={() => void recognizeSelectedAsBarcode()}
+                  title="选中的图如果其实是条码照片（拍暗或被挡住没被自动识别），点这里读出编码并单独拆成一组：它后面的产品图一起归到新组"
+                >
+                  {splitBusy ? '识别中…' : '识别为条码并拆分'}
+                </button>
                 <button
                   className="btn ghost sm"
                   disabled={!selectedFiles.length}
@@ -3092,7 +3547,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 )}
               </div>
             </div>
-          )}
+            )}
+          </div>
 
           {scan.groups.map((g, i) => {
             const out = outputFolders.find((f) => f.sourceIndex === i);
@@ -3115,9 +3571,27 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 numberFolder={numberFolder}
                 numberFiles={numberFolder ? numberFiles[numberFolder] || [] : []}
                 numberPicks={numberFolder ? numberPicks[numberFolder] || [] : []}
+                highlight={flashIndex === i}
                 onToggleNumber={
                   numberFolder ? (name) => toggleNumberPick(numberFolder, name) : undefined
                 }
+                picked={!builtGroups[g.barcodeFile] && reSkuSel.has(pickKey(scan.dir, g.barcodeFile))}
+                onTogglePick={
+                  builtGroups[g.barcodeFile]
+                    ? undefined
+                    : () => {
+                        const k = pickKey(scan.dir, g.barcodeFile);
+                        setReSkuSel((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(k)) next.delete(k);
+                          else next.add(k);
+                          return next;
+                        });
+                      }
+                }
+                builtFolder={builtGroups[g.barcodeFile] || ''}
+                onBuildFolder={() => void buildOneFolder(i)}
+                buildBusy={buildBusyIdx === i}
               />
             );
           })}
@@ -3283,6 +3757,34 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                         {uploads[r.folder].message}
                       </span>
                     )}
+                    {/* 名称不一致：就地改名再传，不用回第 3 步翻这个夹子 */}
+                    {uploads[r.folder]?.state === 'mismatch' && (
+                      <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <input
+                          className="input"
+                          style={{ width: 180, fontSize: 12, padding: '3px 7px' }}
+                          value={nameFix[r.folder] ?? uploads[r.folder]?.omsName ?? ''}
+                          placeholder="改成后台认的名称"
+                          title="默认填后台名称；也可以填你希望后台使用的名字"
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setNameFix((p) => ({ ...p, [r.folder]: v }));
+                          }}
+                        />
+                        <button
+                          className="btn sm"
+                          disabled={applying}
+                          onClick={() => void retryUpload(r.folder)}
+                        >
+                          按此名称重试
+                        </button>
+                      </span>
+                    )}
+                    {uploads[r.folder]?.state === 'error' && (
+                      <button className="btn sm" disabled={applying} onClick={() => void retryUpload(r.folder)}>
+                        重试
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -3370,9 +3872,28 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   lineHeight: 1.7,
                 }}
               >
-                有 {flowIssues.length} 个待补项（缺编码 / 没产品图的会挡住创建文件夹）：
-                {flowIssues.slice(0, 4).join('；')}
-                {flowIssues.length > 4 ? ` 等 ${flowIssues.length} 项` : ''}
+                <div style={{ marginBottom: 6 }}>
+                  有 {flowIssues.length} 个待补项（缺编码 / 没产品图的会挡住创建文件夹），点一下直接跳到那一组：
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {flowIssues.slice(0, 8).map((it, k) => (
+                    <button
+                      key={`${it.index}-${k}`}
+                      type="button"
+                      className="btn sm"
+                      onClick={() => jumpToGroup(it.index)}
+                      title={`跳到第 ${it.index + 1} 组`}
+                      style={{ fontWeight: 600 }}
+                    >
+                      {it.text}
+                    </button>
+                  ))}
+                  {flowIssues.length > 8 && (
+                    <span className="hint" style={{ alignSelf: 'center' }}>
+                      等 {flowIssues.length} 项
+                    </span>
+                  )}
+                </div>
               </div>
             )}
             {codeDrift > 0 && currentKey !== 'scan' && currentKey !== 'copy' && (
@@ -3415,9 +3936,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
               )}
 
               {currentKey === 'review' && (
-                <span className="hint" style={{ fontWeight: 600, color: 'var(--text)' }}>
-                  在上方列表核对 / 修改编码，处理完自动进入下一步
-                </span>
+                <>
+                  {selectedFiles.length > 0 && (
+                    <span className="hint" style={{ fontWeight: 700, color: 'var(--accent, #f97316)' }}>
+                      已选 {selectedFiles.length} 张产品图
+                    </span>
+                  )}
+                  <span className="hint" style={{ fontWeight: 600, color: 'var(--text)' }}>
+                    在上方列表核对 / 修改编码，处理完自动进入下一步
+                  </span>
+                </>
               )}
 
               {currentKey === 'copy' && (
@@ -3594,6 +4122,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
 
               {currentKey === 'number' && (
                 <>
+                  {/* 选了几张常驻显示：缩略图滚出视口后也能看到进度 */}
+                  {totalNumberPicks > 0 && (
+                    <span className="hint" style={{ fontWeight: 700, color: 'var(--accent, #f97316)' }}>
+                      已选 {totalNumberPicks} 张
+                    </span>
+                  )}
                   {/* 现成文件夹模式在正文里已经逐列图，不需要再弹放大面板 */}
                   {!!scan && (
                     <button className="btn" onClick={() => void openNumberPicker()} disabled={applying}>
@@ -3650,6 +4184,11 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                   <button className="btn primary" onClick={runUpload} disabled={applying}>
                     {applyMode === 'upload' || applyMode === 'manual-upload' ? '上传中…' : '上传 OMS'}
                   </button>
+                  {failedUploadFolders.length > 0 && (
+                    <button className="btn" disabled={applying} onClick={() => void retryAllFailed()}>
+                      重试失败项（{failedUploadFolders.length}）
+                    </button>
+                  )}
                   <button
                     className={uploadSkipped ? 'btn' : 'btn ghost'}
                     disabled={applying}
@@ -4075,6 +4614,16 @@ interface GroupRowProps {
   numberFiles?: string[];
   numberPicks?: string[];
   onToggleNumber?: (name: string) => void;
+  /** 这张条码照是否被勾选（用于批量「重试读取 SKU」） */
+  picked?: boolean;
+  onTogglePick?: () => void;
+  /** 编码完整时：建这个组的产品文件夹，并把条码照片移进回收站 */
+  onBuildFolder?: () => void;
+  buildBusy?: boolean;
+  /** 这一组已经单独建过夹：输出文件夹路径（条码照已移出源目录，重读也没意义了） */
+  builtFolder?: string;
+  /** 从底栏「待补项」跳过来时高亮这一组 */
+  highlight?: boolean;
 }
 
 /** 一个条码组：条码缩略图 + 可编辑编码 + 候选 + 产品缩略图 */
@@ -4095,12 +4644,24 @@ function GroupRow({
   numberFiles = [],
   numberPicks = [],
   onToggleNumber,
+  picked = false,
+  onTogglePick,
+  onBuildFolder,
+  buildBusy = false,
+  builtFolder = '',
+  highlight = false,
 }: GroupRowProps) {
   // 编号步骤优先展示输出文件夹里的图（可能已裁切），与编号面板完全一致
   const shownFiles = numberMode && numberFiles.length ? numberFiles : group.files;
   const [preview, setPreview] = useState(false);
+  /** 正在放大的那张图（条码照或产品图）；空串 = 用本组的条码照 */
+  const [previewFile, setPreviewFile] = useState('');
+  /** 放大图所在目录：编号步骤的缩略图来自输出文件夹，和源目录不是同一个 */
+  const [previewDir, setPreviewDir] = useState('');
   // 每次双击都换一个 v：服务端换新后，浏览器不会继续用旧的 240px 缓存
   const [previewNonce, setPreviewNonce] = useState(0);
+  /** 大图缩放：面单上的编码很小，2400px 也常常要放大才看清 */
+  const [zoom, setZoom] = useState(1);
   const thumbStyle: React.CSSProperties = {
     width: 120,
     height: 90,
@@ -4166,21 +4727,66 @@ function GroupRow({
   };
 
   return (
-    <div className="card" style={{ marginBottom: 12, opacity: edit.skip ? 0.55 : 1 }}>
+    <div
+      id={`barcode-group-${index}`}
+      className="card"
+      style={{
+        marginBottom: 12,
+        opacity: edit.skip ? 0.55 : 1,
+        // 吸顶条会盖住顶部，scrollIntoView 定位时留出这段距离
+        scrollMarginTop: 150,
+        ...(highlight
+          ? { outline: '2px solid var(--accent, #f97316)', outlineOffset: 2 }
+          : null),
+      }}
+    >
       <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
         <div style={{ flex: '0 0 120px' }}>
           {group.barcodeFile ? (
-            <img
-              src={barcodeThumbUrl(dir, group.barcodeFile)}
-              alt=""
-              loading="lazy"
-              title={i18n.t('kdf093f7d')}
-              onDoubleClick={() => {
-                setPreviewNonce(Date.now());
-                setPreview(true);
-              }}
-              style={{ ...thumbStyle, cursor: 'zoom-in' }}
-            />
+            builtFolder ? (
+              // 条码照已经移出源目录，缩略图必然裂开：直接给个已建夹的牌子
+              <div
+                title={builtFolder}
+                style={{
+                  ...thumbStyle,
+                  display: 'grid',
+                  placeItems: 'center',
+                  textAlign: 'center',
+                  fontSize: 12,
+                  color: 'var(--ok, #3f9d5a)',
+                  border: '1px dashed var(--border-strong)',
+                }}
+              >
+                已建夹
+                <br />
+                条码图已移出
+              </div>
+            ) : (
+              <div style={{ position: 'relative' }}>
+                {/* 勾选后才参与「重试读取 SKU」；双击仍然看大图 */}
+                <input
+                  type="checkbox"
+                  checked={picked}
+                  onChange={() => onTogglePick?.()}
+                  title="勾选后可批量「重试读取 SKU」"
+                  style={{ position: 'absolute', top: 4, left: 4, zIndex: 2, cursor: 'pointer' }}
+                />
+                <img
+                  src={barcodeThumbUrl(dir, group.barcodeFile)}
+                  alt=""
+                  loading="lazy"
+                  title={i18n.t('kdf093f7d')}
+                  onDoubleClick={() => {
+                    setPreviewNonce(Date.now());
+                    setZoom(1);
+                    setPreviewFile('');
+                    setPreviewDir('');
+                    setPreview(true);
+                  }}
+                  style={{ ...thumbStyle, cursor: 'zoom-in' }}
+                />
+              </div>
+            )
           ) : (
             <div
               style={{
@@ -4198,9 +4804,25 @@ function GroupRow({
               无条码照片
             </div>
           )}
-          <div className="hint" style={{ marginTop: 4 }}>
+          <div className="hint" style={{ marginTop: 4 }} title={builtFolder || undefined}>
             {group.barcodeFile ? `${i18n.t('k48ccc6a5')} · ${i18n.t('kdf093f7d')}` : '手动新建的分组'}
           </div>
+          {builtFolder && (
+            <div className="hint" style={{ marginTop: 2, color: 'var(--ok, #3f9d5a)', wordBreak: 'break-all' }}>
+              已建夹：{builtFolder.split(/[\\/]/).filter(Boolean).slice(-1)[0] || '—'}
+            </div>
+          )}
+          {group.barcodeFile && !builtFolder && onBuildFolder && fullCode && group.files.length > 0 && (
+            <button
+              className="btn sm ghost"
+              disabled={buildBusy}
+              title={`把这一组的 ${group.files.length} 张产品图放进「${edit.code.trim()}」文件夹，并把条码照片移出源目录（data\\barcode-trash 可找回）`}
+              onClick={onBuildFolder}
+              style={{ marginTop: 4, width: '100%' }}
+            >
+              {buildBusy ? '建夹中…' : '建夹并删条码图'}
+            </button>
+          )}
           {group.barcodeText ? (
             <div className="hint" style={{ marginTop: 2, wordBreak: 'break-all', color: 'var(--text)' }}>
               {i18n.t('kac371bde', { p0: group.barcodeText })}
@@ -4377,9 +4999,9 @@ function GroupRow({
               const thumbDir = numberMode && numberFolder ? numberFolder : dir;
               const title = numberMode
                 ? order >= 0
-                  ? `${f}（第 ${order + 1} 张，点击取消）`
-                  : `${f}（点击选中，按点击顺序编号；最多 5 张）`
-                : `${f}${on ? '（已选，点击取消）' : '（点击选中，再在上方选择目标组）'}`;
+                  ? `${f}（第 ${order + 1} 张，点击取消；双击放大）`
+                  : `${f}（点击选中，按点击顺序编号；最多 5 张；双击放大）`
+                : `${f}${on ? '（已选，点击取消）' : '（点击选中，再在上方选择目标组）'}（双击放大）`;
               return (
                 <button
                   key={f}
@@ -4387,6 +5009,14 @@ function GroupRow({
                   title={title}
                   aria-pressed={on}
                   onClick={() => (numberMode ? onToggleNumber?.(f) : onToggleFile(f))}
+                  onDoubleClick={() => {
+                    // 双击会先触发两次 onClick（选中再取消，净效果不变），这里只负责放大
+                    setPreviewNonce(Date.now());
+                    setZoom(1);
+                    setPreviewFile(f);
+                    setPreviewDir(thumbDir);
+                    setPreview(true);
+                  }}
                   style={{
                     position: 'relative',
                     width: 56,
@@ -4472,20 +5102,36 @@ function GroupRow({
             style={{ maxWidth: '94vw', maxHeight: '94vh', display: 'flex', flexDirection: 'column', gap: 10 }}
             onClick={(e) => e.stopPropagation()}
           >
-            <img
-              src={`${barcodeThumbUrl(dir, group.barcodeFile, 2400)}&v=${previewNonce}`}
-              alt=""
-              style={{
-                maxWidth: '94vw',
-                maxHeight: '86vh',
-                objectFit: 'contain',
-                borderRadius: 10,
-                background: '#000',
-              }}
-            />
+            <div style={{ overflow: 'auto', maxHeight: '86vh', borderRadius: 10 }}>
+              <img
+                src={`${barcodeThumbUrl(previewDir || dir, previewFile || group.barcodeFile, 2400)}&v=${previewNonce}`}
+                alt=""
+                onWheel={(e) => {
+                  // 面单上的编码很小，看大图基本都要再放大一级
+                  setZoom((z) => Math.min(6, Math.max(1, z * (e.deltaY < 0 ? 1.15 : 0.87))));
+                }}
+                onDoubleClick={() => setZoom(1)}
+                style={{
+                  maxWidth: '94vw',
+                  maxHeight: '86vh',
+                  objectFit: 'contain',
+                  borderRadius: 10,
+                  background: '#000',
+                  transform: `scale(${zoom})`,
+                  transformOrigin: 'center center',
+                  transition: 'transform .12s ease',
+                  cursor: zoom > 1 ? 'grab' : 'zoom-in',
+                  display: 'block',
+                  margin: '0 auto',
+                }}
+              />
+            </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <span className="hint" style={{ color: '#fff', wordBreak: 'break-all' }}>
-                {group.barcodeFile}
+                {previewFile || group.barcodeFile}
+              </span>
+              <span className="hint" style={{ color: '#fff', whiteSpace: 'nowrap' }}>
+                滚轮缩放 {Math.round(zoom * 100)}% · 双击还原
               </span>
               <button className="btn sm" style={{ marginLeft: 'auto' }} onClick={() => setPreview(false)}>
                 {i18n.t('kb15d9127')}

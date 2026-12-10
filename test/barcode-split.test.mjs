@@ -202,3 +202,19 @@ test('isBarcodeImage：白底产品图不会被误判成面单', async () => {
     await fsp.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('isBarcodeImage：欠曝的黄色面单也能识别（实测 90/80/12 那种）', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tuku-dark-'));
+  const file = path.join(dir, 'dark-label.jpg');
+  // 整张只有正常曝光的 35% 左右：旧阈值连宽松档的 r > 110 都过不去，
+  // 这张面单会被当成产品图留在上一组，后面的产品全部并进同一组。
+  const svg =
+    '<svg width="400" height="400"><rect width="400" height="400" fill="#372d0e"/>' +
+    '<rect x="80" y="100" width="240" height="180" fill="#59500c"/></svg>';
+  try {
+    await sharp(Buffer.from(svg)).jpeg({ quality: 92 }).toFile(file);
+    assert.equal(await isBarcodeImage(file), true);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
