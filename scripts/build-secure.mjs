@@ -155,6 +155,14 @@ function restore() {
  * @returns {Promise<string|null>} 备用输出目录（相对 ROOT），null = 用默认 release-build
  */
 async function prepareOutput() {
+  // 占用探测：asar 正被别人开着的时候，删也删不掉、删掉了下次写还会被重新盯上
+  // （索引器/杀软会跟着新文件走），不如直接换目录，省掉一轮注定失败的删除重试。
+  const asar = path.join(UNPACKED_DIR, 'resources', 'app.asar');
+  if (fs.existsSync(asar) && !canOpenExclusive(asar)) {
+    const fallback = tempOutputDir();
+    console.warn(`[secure] app.asar 正被其他进程占用，直接改用系统临时目录：${fallback}`);
+    return fallback;
+  }
   let lastErr = null;
   for (let attempt = 0; attempt < 6; attempt++) {
     try {
@@ -173,9 +181,23 @@ async function prepareOutput() {
   // 注意不能只在仓库里换个目录名：占用者往往是编辑器/索引器，
   // 它会继续盯着 E:\youyouvault 下新建的 app.asar，照样 EPERM。
   // 放到系统临时目录（工作区之外）才真正绕开。
-  const fallback = path.join(os.tmpdir(), `tuku-build-${stamp}`);
+  const fallback = tempOutputDir();
   console.warn(`[secure] win-unpacked 清理失败（${lastErr?.message || lastErr}），改用系统临时目录：${fallback}`);
   return fallback;
+}
+
+/** 独占打开成功 = 没被占用；r+ 不会改动内容，只是问一下写句柄 */
+function canOpenExclusive(file) {
+  try {
+    fs.closeSync(fs.openSync(file, 'r+'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tempOutputDir() {
+  return path.join(os.tmpdir(), `tuku-build-${stamp}`);
 }
 
 /** 备用目录打出来的安装包 copy 回 release-build，发布脚本/文档里的路径不用改 */
@@ -213,35 +235,66 @@ function runBuild(outputDir) {
     const cmd = useCli ? process.execPath : process.platform === 'win32' ? 'npm.cmd' : 'npm';
     const child = spawn(cmd, useCli ? [npmCli, ...args] : args, {
       cwd: ROOT,
-      stdio: 'inherit',
+      // 不用 inherit：要留一段输出尾巴判断失败原因（区分「被占用」和真正的构建错误）
+      stdio: ['inherit', 'pipe', 'pipe'],
       // 产物换了目录（win-unpacked 被占用时的备用目录）后，dist 里算 SHA256 / 写说明
       // 的那两步要知道去哪儿取文件；否则它们会在 release-build 里找空并失败
       env: outputDir ? { ...process.env, TUKU_BUILD_DIR: outputDir } : process.env,
       shell: useCli ? false : true,
     });
-    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`打包失败，退出码 ${code}`))));
+    let tail = '';
+    const relay = (stream, out) => {
+      stream.setEncoding('utf8');
+      stream.on('data', (text) => {
+        out.write(text);
+        tail = (tail + text).slice(-8000);
+      });
+    };
+    relay(child.stdout, process.stdout);
+    relay(child.stderr, process.stderr);
+    child.on('exit', (code) => {
+      if (code === 0) return resolve();
+      // tail 挂到错误上：调用方据此决定要不要换目录重试
+      reject(Object.assign(new Error(`打包失败，退出码 ${code}`), { tail }));
+    });
     child.on('error', reject);
   });
+}
+
+/**
+ * 先在工作区里打包；electron-builder 重写 app.asar 时被索引器/杀软锁住会 EBUSY，
+ * 这种失败换到系统临时目录重跑一次基本都能过（占用者只盯着工作区）。
+ * @returns {Promise<string|null>} 实际产物目录，null = release-build
+ */
+async function buildWithRetry(outputDir) {
+  try {
+    await runBuild(outputDir);
+    return outputDir;
+  } catch (err) {
+    const busy = /EBUSY|EPERM|resource busy or locked|unlink .*app\.asar/i.test(String(err.tail || ''));
+    if (outputDir || !busy) throw err;
+    const fallback = tempOutputDir();
+    console.warn(`[secure] 工作区内打包被占用（app.asar 被锁），改用系统临时目录重试：${fallback}`);
+    await runBuild(fallback);
+    return fallback;
+  }
 }
 
 const skip = /^(1|true|on)$/i.test(String(process.env.TUKU_SKIP_OBFUSCATE || '')) || process.argv.includes('--debug');
 if (skip) {
   console.log('[secure] TUKU_SKIP_OBFUSCATE=1：本次为调试包，不做混淆');
-  const outputDir = await prepareOutput();
   try {
-    await runBuild(outputDir);
-    if (outputDir) collectArtifacts(outputDir);
+    const finalDir = await buildWithRetry(await prepareOutput());
+    if (finalDir) collectArtifacts(finalDir);
   } catch (err) {
     console.error(err.message);
     process.exit(1);
   }
 } else {
   await obfuscate();
-  let outputDir;
   try {
-    outputDir = await prepareOutput();
-    await runBuild(outputDir);
-    if (outputDir) collectArtifacts(outputDir);
+    const finalDir = await buildWithRetry(await prepareOutput());
+    if (finalDir) collectArtifacts(finalDir);
   } finally {
     restore();
   }
