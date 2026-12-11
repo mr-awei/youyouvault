@@ -174,6 +174,12 @@ const STEP_DEFS: { key: StepKey; title: string }[] = [
 ];
 
 /**
+ * 吸顶工具条（扫描摘要 + 手动调整分组）只在「识别 → 核对 → 建夹」这几步出现。
+ * 构图之后用不到改分组，还钉着就是拿上一步的面板占地方。
+ */
+const GROUP_TOOL_STEPS: StepKey[] = ['scan', 'resolve', 'review', 'copy'];
+
+/**
  * OMS 后台地址。
  * 多个候选时点开对应设计单详情，用户可以在后台核对/选择；
  * 没有具体 id 时落到「视觉设计」列表页。
@@ -223,6 +229,19 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const scanImagesRef = useRef(0);
   /** 用户是否手动改过拍摄日期：改过就不再被扫描结果的建议日期覆盖 */
   const dateTouchedRef = useRef(false);
+  /**
+   * 用户是否手填过「日期文件夹」。
+   * 这个值也会被「按同级目录学习」异步回填，学习晚到时不能把用户刚敲的名字冲掉。
+   */
+  const dateFolderTouchedRef = useRef(false);
+  /** 上一次扫描的源目录：换目录时把上面两个「用户改过」的标记清掉，新批次重新跟 EXIF 走 */
+  const lastScanDirRef = useRef('');
+  /**
+   * 分组结构代数：拆组 / 移图 / 并图 / 重扫都会 +1。
+   * OMS 查询这类异步请求按下标回写 edits，请求飞行中分组一变下标就错位，
+   * 回写会把编码写到别的组上；回来时代数对不上就直接丢弃结果。
+   */
+  const groupsRevRef = useRef(0);
   const [cancelling, setCancelling] = useState(false);
   const [applyMode, setApplyMode] = useState<
     | 'copy'
@@ -265,6 +284,14 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const [uploadedOk, setUploadedOk] = useState(false);
   const [reported, setReported] = useState(false);
   const [uploads, setUploads] = useState<Record<string, UploadOutcome>>({});
+  /**
+   * uploads 的镜像：重试上传在异步回调里要判断「还剩几个失败的」，
+   * 直接读 state 会拿到点击那一刻的旧快照（连着重试时尤其明显）。
+   */
+  const uploadsRef = useRef<Record<string, UploadOutcome>>({});
+  useEffect(() => {
+    uploadsRef.current = uploads;
+  }, [uploads]);
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
   /** 入库进度（SSE barcode-import 推送）：几千张时不让吸底条一直转圈没有数字 */
   const [barcodeImportProgress, setBarcodeImportProgress] = useState<{ done: number; total: number } | null>(null);
@@ -297,6 +324,19 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
    */
   const stepBarRef = useRef<HTMLDivElement | null>(null);
   const [stepBarH, setStepBarH] = useState(0);
+  /**
+   * 窄窗口只显示步骤序号（标题收进 tooltip）。
+   * 1080px 下十个带标题的按钮必然折成两行，吸顶区白高一倍；序号 + ✓ 已经够认，
+   * 当前步骤的全名底栏一直写着。
+   */
+  const [narrowSteps, setNarrowSteps] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1180px)');
+    const sync = () => setNarrowSteps(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
   useEffect(() => {
     const el = stepBarRef.current;
     if (!el) return;
@@ -450,7 +490,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         .barcodeDateFolder(rootDir.trim(), date)
         .then((r) => {
           if (!r?.name) return;
-          setDateFolder(r.name);
+          // 用户自己填过就不覆盖：学习只负责给默认值，不能把刚敲的名字改回去
+          if (!dateFolderTouchedRef.current) setDateFolder(r.name);
           setDateFolderHint({
             learned: !!r.learned,
             label: r.label || '',
@@ -515,6 +556,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     const order = [...scan.groups.flatMap((g) => g.files), ...scan.ungrouped];
     const files = order.filter((f) => moving.has(f));
     if (!files.length) return;
+    groupsRevRef.current += 1;
     setScan((prev) => {
       if (!prev) return prev;
       const groups = prev.groups.map((g) => ({ ...g, files: g.files.filter((f) => !moving.has(f)) }));
@@ -759,9 +801,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   /** 用 5 位主 SKU 查 OMS 待拍摄完整编码，并合并进编码框 */
   const runOmsQuery = async (skus: string[], skuOf: (i: number) => string) => {
     if (!skus.length) return;
+    const rev = groupsRevRef.current;
     setOmsQuerying(true);
     try {
       const { results } = await api.omsResolve(skus);
+      // 请求飞行中拆组 / 移图 / 重扫过：edits 的下标已经和发起时不是同一批组，
+      // 照旧按下标回写会把 A 组的编码写到 B 组上，直接丢弃让用户重查。
+      if (rev !== groupsRevRef.current) {
+        onToast('查询期间分组变了，本次 OMS 结果已丢弃，请重新查询', 'error');
+        return;
+      }
       setEdits((prev) =>
         prev.map((edit, i) => {
           const sku = skuOf(i);
@@ -839,6 +888,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
    */
   const retrySku = async () => {
     if (!scan || reSkuBusy || !reSkuSel.size) return;
+    const rev = groupsRevRef.current;
     const items = [...reSkuSel].map((k) => {
       const cut = k.lastIndexOf('|');
       return { dir: k.slice(0, cut), file: k.slice(cut + 1) };
@@ -846,6 +896,11 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setReSkuBusy(true);
     try {
       const r = await api.barcodeRedecode(items);
+      // 重读期间分组变了：nextGroups 是按发起时的组序算的，直接套上去会把拆组 / 移图冲掉
+      if (rev !== groupsRevRef.current) {
+        onToast('重读期间分组变了，本次结果已丢弃，请重新读取', 'error');
+        return;
+      }
       const hits = new Map(r.items.filter((x) => x.ok).map((x) => [x.file, x]));
       // 用旧 groups 的索引对齐 edits（条码文件名不变，索引就不会错位）
       const nextGroups = scan.groups.map((g) => {
@@ -870,7 +925,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
           mainSku: e.mainSku || (hit.candidates || []).find((c) => c.length === 5) || e.mainSku,
         };
       });
-      setScan({ ...scan, groups: nextGroups });
+      setScan((prev) => (prev ? { ...prev, groups: nextGroups } : prev));
       setEdits(nextEdits);
       setReSkuSel(new Set());
       // 只 OCR 出几行字、没给出编码的不算「读到」：那多半还是拍糊了
@@ -954,6 +1009,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
           g.warnings.push({ code: 'empty', text: '这一组没有产品图' });
         }
       }
+      groupsRevRef.current += 1;
       setScan((prev) =>
         prev ? { ...prev, groups, barcodeCount: prev.barcodeCount + hits.size } : prev
       );
@@ -1007,11 +1063,21 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
     setBuildBusyIdx(i);
     try {
+      // 已经建过一批时，补建必须落回同一批的日期目录：用输入框重算会把同批的夹子
+      // 分散到两个日期目录，而入库 / 上传只认 applied.dateDir 那一个。
+      const builtDateDir = String(applied?.dateDir || '').trim();
+      const buildRoot = builtDateDir ? pathParent(builtDateDir) : rootDir.trim();
+      const buildDateFolder = builtDateDir
+        ? pathBase(builtDateDir)
+        : dateFolder.trim() || date || localToday();
+      const inputDir = `${rootDir.trim().replace(/[\\/]+$/, '')}|${dateFolder.trim() || date || localToday()}`;
+      const batchDir = `${buildRoot.replace(/[\\/]+$/, '')}|${buildDateFolder}`;
+      const locationChanged = !!builtDateDir && inputDir.toLowerCase() !== batchDir.toLowerCase();
       const result = await api.barcodeApply({
         dir: scan.dir,
-        root: rootDir.trim(),
+        root: buildRoot,
         date: date || localToday(),
-        dateFolder: dateFolder.trim() || date || localToday(),
+        dateFolder: buildDateFolder,
         groups: [{ code, files: g.files, productName: edit.productName, mainSku: edit.mainSku }],
         importToLibrary: false,
         cleanStale: false,
@@ -1027,6 +1093,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       // 否则这一组虽然落到磁盘上，流程里却看不见它
       setApplied((prev) => ({
         ...(prev || result),
+        // 整批以最后一次建夹返回的日期目录为准，别让合并把旧值留下
+        dateDir: result.dateDir,
         results: [
           ...(prev?.results || []).filter((x) => x.folder !== folder),
           { ...row, sourceIndex: i },
@@ -1051,7 +1119,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         `已建夹 ${code}（${folder}）` +
           (moved
             ? '，条码照片已移出源目录（data\\barcode-trash 可找回）'
-            : '；条码照片没能移出源目录，稍后手动删即可'),
+            : '；条码照片没能移出源目录，稍后手动删即可') +
+          (locationChanged
+            ? `；日期/根目录改过了：这批夹子仍统一建在原目录（${pathBase(builtDateDir)}），要换位置请回第 4 步整批重建`
+            : ''),
         'info'
       );
     } catch (err) {
@@ -1069,6 +1140,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     const scanId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     scanIdRef.current = scanId;
     scanImagesRef.current = 0;
+    // 新一批分组：上一批飞行中的 OMS / 重读结果一律作废
+    groupsRevRef.current += 1;
+    // 换了源目录就是新一批素材：上一批手选的日期/日期文件夹名不能继续套在这批上，
+    // 否则第二天扫新目录时照片 EXIF 日期和日期文件夹都还停在前一天。
+    if (srcDir.trim() !== lastScanDirRef.current) {
+      lastScanDirRef.current = srcDir.trim();
+      dateTouchedRef.current = false;
+      dateFolderTouchedRef.current = false;
+      setDateFolder('');
+    }
     setScanning(true);
     setScanProgress({ phase: 'start', done: 0, total: 0, elapsedMs: 0 });
     setCancelling(false);
@@ -1096,9 +1177,17 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         }))
       );
       // 日期默认是「今天」，但扫描结果带的是照片 EXIF 拍摄日期：隔天早上处理昨晚的素材时，
-      // 不跟着改就会把文件夹和日报放进错误的日期。用户手动改过日期就尊重用户的选择。
-      if (!dateTouchedRef.current && result.date) setDate(result.date);
-      setDateFolder((prev) => prev || result.date);
+      // 不跟着改就会把文件夹和日报放进错误的日期。
+      // 只要用户动过拍摄日期（哪怕在日历里重选了同一天），就以用户为准：
+      // 之前只在 change 事件里记「改过」，选了同一天不会有 change，扫完还是被 EXIF 顶掉。
+      // 「日期文件夹」是否手填过是另一件事：手填只挡住学习回填，不该顺带锁死拍摄日期。
+      const keepDate = dateTouchedRef.current;
+      if (!keepDate && result.date) setDate(result.date);
+      // 日期跟着 EXIF 变了，文件夹名也要重新学：上一批的 2026-12-10 留着会把这批放进旧夹。
+      // 清空后由「按同级目录学习」按新日期补回同样的命名格式。
+      if (!keepDate && !dateFolderTouchedRef.current) setDateFolder('');
+      // 从识别条码走完整流程：文件夹都是新建的，默认全部上传（「只上传改动过的」留给现成文件夹流程）
+      setOnlyChangedUpload(false);
       if (!result.groups.length) onToast(i18n.t('k07190065'));
       // 已配置 OMS 时顺手换成完整编码并补产品名（只取「待拍摄」）
       if (omsLoggedIn) {
@@ -1179,6 +1268,9 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     let done = 0;
     let uploadedTotal = 0;
     let failed = 0;
+    // 现成文件夹模式没有逐行结果列表（列表只渲染 applied.results），
+    // 提示里必须直接说清是哪几个没传上去，否则「详情见列表」指向一个不存在的东西。
+    const failedNames: string[] = [];
     try {
       for (const f of target) {
         const folder = manualFolderPath(f.rel);
@@ -1195,13 +1287,17 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
           const { outcome, failedParts } = describeUpload(res);
           uploadedTotal += res.uploaded;
           // 部分图片没传上去也算这个 SKU 没完成：留着红行，再点一次会只补缺失的
-          if (failedParts) failed += 1;
+          if (failedParts) {
+            failed += 1;
+            failedNames.push(f.name);
+          }
           if (res.displayName) {
             setManualNames((prev) => (prev[f.name] ? prev : { ...prev, [f.name]: res.displayName }));
           }
           setUploads((prev) => ({ ...prev, [folder]: outcome }));
         } catch (err) {
           failed += 1;
+          failedNames.push(f.name);
           const e = err as Error & { code?: string };
           setUploads((prev) => ({
             ...prev,
@@ -1222,7 +1318,9 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       const tail = skippedFolders ? `；跳过 ${skippedFolders} 个（未勾选或未改动）` : '';
       onToast(
         failed
-          ? `已上传 ${uploadedTotal} 张${tail}；${failed} 个 SKU 没全部传上去，详情见列表`
+          ? `已上传 ${uploadedTotal} 张${tail}；${failed} 个 SKU 没全部传上去：${failedNames
+              .slice(0, 3)
+              .join('、')}${failed > 3 ? ' 等' : ''}。再点一次「上传 OMS」会只补缺失的图`
           : `已上传 ${uploadedTotal} 张到 OMS${tail}`,
         failed ? 'error' : 'info'
       );
@@ -1389,8 +1487,17 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       },
     }));
     const { outcome } = await uploadOne(folder, code, expectedName);
-    setUploads((p) => ({ ...p, [folder]: outcome }));
+    // 立即同步镜像：连着重试时下一次判断要看到这一次的结果
+    const merged = { ...uploadsRef.current, [folder]: outcome };
+    uploadsRef.current = merged;
+    setUploads(merged);
     if (outcome.state === 'uploaded' || outcome.state === 'skipped') {
+      // 失败项全部补传成功后才把第 9 步标成完成：以前只更新单夹状态，
+      // 重试完全部成功步骤条仍是红的，而「重试失败项」按钮已经消失，等于卡死。
+      const stillBad = Object.values(merged).some(
+        (u) => u.state === 'mismatch' || u.state === 'error'
+      );
+      if (!stillBad) setUploadedOk(true);
       onToast('已按新名称重新上传成功', 'info');
       setNameFix((p) => {
         const next = { ...p };
@@ -1484,7 +1591,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     ? // 同编码会合并到同一个文件夹：按 folder 去重，优先保留填了产品名的那一组（入库要写标签）
       [
         ...applied.results
-          .filter((r) => r.folder)
+          // 「跳过此组」在建夹之后也要生效：否则这个夹子照样被编号 / 入库 / 上传
+          .filter((r) => r.folder && !edits[r.sourceIndex]?.skip)
           .reduce(
             (map, r) => {
               const prev = map.get(r.folder);
@@ -1517,11 +1625,11 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
 
   /**
    * 参与范围的默认值：1:1 只查 eBay（非 eBay 不必正方形）；编号/入库/上传默认全选。
-   * 一个 eBay 文件夹都没有时，1:1 也退回全选，否则这一步「零个参与」会直接算通过。
+   * 以前「一个 eBay 都没有」时 1:1 会退回全选，非 eBay 的产品图也被要求 1:1，
+   * 用户照着「自动居中裁剪」一按就把本不该动的图裁了；没 eBay 时这一步本来就无事可做。
    */
-  const noEbayFolders = !outputFolders.some((f) => platformOf(f.code) === 'eBay');
   const pickDefault = (step: PickStep, code: string) =>
-    noEbayFolders || step !== 'ratio' || platformOf(code) === 'eBay';
+    step !== 'ratio' || platformOf(code) === 'eBay';
 
   /** 某一步参与处理的文件夹（默认值 + 用户勾选） */
   const pickedFolders = (step: PickStep) =>
@@ -1612,6 +1720,38 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       onToast(i18n.t('k27d4b20c'), 'error');
       return;
     }
+    // 重跑「创建文件夹」会先复制原图，再把夹里「不属于本次分组」的文件移到 .stale：
+    // 已经裁切 / 白平衡 / 编号过的 1.jpg… 正好会被当成旧文件挪走。动手前先问一句。
+    const hasDownstreamWork =
+      !!cropReport ||
+      !!numbered ||
+      !!imported ||
+      Object.keys(changedDirs).length > 0 ||
+      Object.keys(uploads).length > 0;
+    if (hasDownstreamWork) {
+      const ok = await confirmDialog('重建文件夹会作废已处理的成果，继续？', {
+        detail:
+          '这批文件夹已经裁切 / 白平衡 / 编号 / 入库过。重建时后端会先把原图复制回来，再把夹里不属于本次分组的文件移到 .stale 子目录（可找回，但编号和裁切要重做）。',
+      });
+      if (!ok) return;
+    }
+    // 日期 / 根目录改过之后重建，会在新位置再复制一整批，旧文件夹留在磁盘上没人管：
+    // 后面编号 / 入库 / 上传只认新的一批，用户很容易以为旧夹里的是最终成果。
+    const nextDateDir = rootDir.trim()
+      ? `${rootDir.trim().replace(/[\\/]+$/, '')}${rootDir.includes('\\') ? '\\' : '/'}${
+          dateFolder.trim() || date || localToday()
+        }`
+      : '';
+    const movesBatch =
+      !!applied?.dateDir &&
+      !!nextDateDir &&
+      applied.dateDir.toLowerCase() !== nextDateDir.toLowerCase();
+    if (movesBatch) {
+      const ok = await confirmDialog('日期 / 根目录变了，会在新位置再建一批？', {
+        detail: `已建的文件夹在 ${applied?.dateDir}，这次会建到 ${nextDateDir}；旧文件夹不会自动删除，后面的编号 / 入库 / 上传只认新的一批。`,
+      });
+      if (!ok) return;
+    }
     setApplyMode('copy');
     try {
       const result = await api.barcodeApply({
@@ -1685,7 +1825,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       const build = (step: PickStep) => {
         const next: Record<string, boolean> = {};
         for (const f of outputFolders) {
-          next[f.folder] = prev[step][f.folder] ?? (noEbayFolders || step !== 'ratio' || platformOf(f.code) === 'eBay');
+          next[f.folder] = prev[step][f.folder] ?? pickDefault(step, f.code);
         }
         return next;
       };
@@ -2158,8 +2298,20 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     });
     // 现成文件夹没有「输出根目录/日期」这两层：把它的父目录当根、它本身当日期文件夹，
     // 后端只允许入库这两层下面的文件夹，传别的会被拒。
-    const importRoot = scan ? rootDir.trim() : pathParent(manualDir);
-    const importDateFolder = scan ? dateFolder.trim() || date : pathBase(manualDir);
+    // 建夹之后用户可能又改过日期 / 根目录：入库必须按「文件夹实际建在哪」来传
+    // （applied.dateDir），用输入框重算会得到新目录，每个夹都会被判成「不在输出根目录/日期下」。
+    // outputFolders 的来源就是这两个：有 applied 用它的日期目录，否则用现成文件夹的父目录。
+    const builtDateDir = String(applied?.dateDir || '').trim();
+    const importRoot = builtDateDir
+      ? pathParent(builtDateDir)
+      : manualDir
+        ? pathParent(manualDir)
+        : rootDir.trim();
+    const importDateFolder = builtDateDir
+      ? pathBase(builtDateDir)
+      : manualDir
+        ? pathBase(manualDir)
+        : dateFolder.trim() || date;
     // 入库几千张要跑几分钟：带上 importId 订阅服务端进度，别让界面一直停在「正在登记…」
     const importId = `import-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     importIdRef.current = importId;
@@ -2319,6 +2471,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
 
   /** 首个条码之前的图片：用户确认属于第 1 组时，手动并进去，避免漏拷 */
   const assignUngroupedToFirst = () => {
+    if (!scan?.groups.length || !scan.ungrouped.length) return;
+    groupsRevRef.current += 1;
     setScan((prev) => {
       if (!prev || !prev.groups.length || !prev.ungrouped.length) return prev;
       const groups = prev.groups.map((g, i) =>
@@ -2326,6 +2480,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       );
       return { ...prev, groups, ungrouped: [] };
     });
+    // 第 1 组的图片变了：已复制的文件夹里没有这些图，入库 / 上传会整批漏掉
+    if (invalidateBuiltFolders()) {
+      onToast('图片已并进第 1 组：回第 4 步「创建文件夹」重建一次即可，不用重新扫描', 'info');
+    }
   };
 
   const scanReportRows = scan
@@ -2368,6 +2526,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   // 两批并存：第 4 步已经建好一批（编号/入库/上传都走它），报表又选了另一批。
   // 这是有意保留的能力（报表可能报另一批的工时），但必须明确提示，否则两份成果对不上还没人知道。
   const reportMixedSources = !!applied && manualReportRows.length > 0;
+
+  // 报表内容随编码 / 产品名 / 分组 / 来源文件夹变化：上一份日报已经过期，
+  // 步骤条不能再挂绿勾（以前改完编码仍然显示「报表已完成」，导出的还是旧内容）。
+  useEffect(() => {
+    setReported(false);
+  }, [edits, applied, manualDir, manualFolders, manualNames]);
 
   // 清空日期输入时别退回 UTC：本地 0~8 点在 toISOString 里还是前一天
   const shootDate = date || localToday();
@@ -2438,7 +2602,20 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       ),
     // 核对只看「能不能建文件夹」：缺编码 / 没产品图才算没做完，产品名不挡
     review: !!scan && scan.groups.length > 0 && codeIssues.length === 0,
-    copy: outputFolders.length > 0,
+    /**
+     * 整批都建好才算完成。以前只判「至少有一个文件夹」，于是逐个点「建夹」建了 1 组，
+     * 这一步就变绿并把用户送去构图 —— 剩下几十组既不提示也没人处理，后面入库/上传
+     * 只围着那一个夹转。勾了「跳过此组」的和没编码的组不算缺。
+     */
+    copy: scan
+      ? !!applied &&
+        scan.groups.every(
+          (g, i) =>
+            !!edits[i]?.skip ||
+            !String(edits[i]?.code ?? g.code ?? '').trim() ||
+            applied.results.some((r) => r.sourceIndex === i && !!r.folder)
+        )
+      : outputFolders.length > 0,
     // 有不是 1:1 的图就停在这一步：用户手动裁完再检查一次即可继续。
     // 「读不到尺寸」的图不算拦路：本页没有手段能修它（裁切台都打不开），
     // 以前会把这一步永远钉死、反复把人拉回构图。
@@ -2868,6 +3045,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
               // 日报文件名带日期：改了日期，上一份「已完成」就不作数了
               setReported(false);
             }}
+            // 在日历里重选了同一天不会有 change 事件；只要动过这个字段就按用户的选择算
+            onBlur={() => {
+              dateTouchedRef.current = true;
+            }}
           />
           <span className="hint">{i18n.t('k0600844a')}</span>
         </div>
@@ -2879,7 +3060,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
             className="input"
             style={{ width: 220 }}
             value={dateFolder}
-            onChange={(e) => setDateFolder(e.target.value)}
+            onChange={(e) => {
+              dateFolderTouchedRef.current = true;
+              setDateFolder(e.target.value);
+            }}
             placeholder={shootDate}
           />
           {dateFolderHint?.learned && (
@@ -3022,7 +3206,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
             ref={stepBarRef}
             style={{
               display: 'flex',
-              gap: 8,
+              gap: 6,
               alignItems: 'center',
               flexWrap: 'wrap',
               // 吸顶：滚到上面就钉住，回到原位后自然恢复滚动
@@ -3030,21 +3214,21 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
               top: 0,
               zIndex: 30,
               background: 'var(--bg)',
-              paddingTop: 8,
-              paddingBottom: 8,
-              marginTop: -8,
-              marginBottom: 6,
+              paddingTop: 5,
+              paddingBottom: 5,
+              marginTop: -5,
+              marginBottom: 4,
               borderBottom: '1px solid var(--border)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
               {STEP_DEFS.map((s, i) => {
                 const done = isDone(s.key);
                 const active = s.key === currentKey;
                 const blocked = canEnterStep(s.key);
                 return (
                   <React.Fragment key={s.key}>
-                    {i > 0 && <span style={{ color: 'var(--line)', fontSize: 11 }}>›</span>}
+                    {i > 0 && <span style={{ color: 'var(--line)', fontSize: 10 }}>›</span>}
                     <button
                       type="button"
                       title={blocked || `跳到「${s.title}」`}
@@ -3053,10 +3237,10 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                       style={{
                         display: 'flex',
                         alignItems: 'center',
-                        gap: 6,
-                        padding: '4px 10px 4px 5px',
-                        borderRadius: 8,
-                        fontSize: 12,
+                        gap: 5,
+                        padding: narrowSteps ? '2px 3px' : '2px 8px 2px 3px',
+                        borderRadius: 7,
+                        fontSize: 11.5,
                         cursor: blocked && !active ? 'not-allowed' : 'pointer',
                         border: `1px solid ${
                           active ? 'var(--accent, #4c8dff)' : done ? 'var(--ok, #3c9d5d)' : 'var(--line)'
@@ -3073,12 +3257,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                     >
                       <span
                         style={{
-                          width: 18,
-                          height: 18,
+                          width: 16,
+                          height: 16,
                           borderRadius: '50%',
                           display: 'grid',
                           placeItems: 'center',
-                          fontSize: 11,
+                          fontSize: 10,
                           fontWeight: 700,
                           background: active
                             ? 'var(--accent, #4c8dff)'
@@ -3091,7 +3275,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                       >
                         {done && !active ? '✓' : i + 1}
                       </span>
-                      {s.title}
+                      {!narrowSteps && s.title}
                     </button>
                   </React.Fragment>
                 );
@@ -3101,6 +3285,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
               <span className="hint" title="已完成的步骤数（跳过的步骤也算完成）">
                 {doneCount}/{STEP_DEFS.length}
               </span>
+              {/* 分组面板只在识别/核对/建夹这几步吸顶，勾选数放到流程条上，别的步骤也看得见 */}
+              {selectedFiles.length > 0 && (
+                <span
+                  className="hint"
+                  style={{ fontWeight: 600, color: 'var(--accent, #f97316)' }}
+                  title="已在分组缩略图上勾选的产品图张数"
+                >
+                  已选 {selectedFiles.length} 张
+                </span>
+              )}
               {prevStep && (
                 <button
                   className="btn sm ghost"
@@ -3185,6 +3379,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 setManualNames({});
                 // 这批文件夹的结果跟着作废，否则步骤条还挂着上一批的绿勾
                 resetDownstream();
+                // 别停在已经没有数据的步骤上：清掉手选步骤，回到第一个未完成的（构图）
+                setStepOverride(null);
               }}
             >
               清除
@@ -3428,70 +3624,67 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
 
       {scan && (
         <>
-          {/* 工具条 + 手动分组面板：跟十步流程条一起吸顶，滚到哪个组都能看到「已选 N 张」和操作按钮 */}
-          <div
-            style={{
-              position: 'sticky',
-              top: stepBarH,
-              zIndex: 25,
-              background: 'var(--bg)',
-              paddingTop: 6,
-              marginTop: -6,
-            }}
-          >
-            <div className="toolbar">
-              <span style={{ color: 'var(--muted)', fontSize: 12 }}>{i18n.t('k59115b55')}</span>
-              <span className="hint">
-                {i18n.t('kfda2afc6', {
-                  p0: scan.total,
-                  p1: scan.groups.length,
-                  p2: scan.ungrouped.length,
-                })}
-              </span>
-              <button className="btn sm" onClick={queryOms} disabled={omsQuerying || scanning}>
-                {omsQuerying ? i18n.t('ka9119608') : i18n.t('k78d29635')}
-              </button>
-              {/* 读歪的那几张：勾上单独重读，不必整目录重扫 */}
-              {reSkuSel.size > 0 && (
-                <button className="btn sm primary" onClick={() => void retrySku()} disabled={reSkuBusy}>
-                  {reSkuBusy ? '正在重读…' : `重试读取 SKU（${reSkuSel.size}）`}
-                </button>
-              )}
-              <span className="hint" style={{ marginLeft: 'auto' }}>
-                {i18n.t('k0600844a')}
-              </span>
-            </div>
-
-            {/* 手动分组：条码过明过暗识别失败、或自动分组切错时，用户自己勾选图片改归属。
-                编号步骤的缩略图被「选前五张」占用，这里再摆一套只会点错，先藏起来 */}
-            {currentKey !== 'number' && (
-              <div
-                className="card"
-                style={{
-                  marginBottom: 12,
-                  // 吸顶卡片必须是实底，否则下面的分组会透上来
-                  background: 'var(--solid-panel)',
-                  boxShadow: '0 10px 24px rgba(0, 0, 0, 0.25)',
-                }}
-              >
-              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
-                <b style={{ fontSize: 13 }}>手动调整分组</b>
+          {/*
+            吸顶只在「识别 → 核对 → 建夹」这几步出现：构图之后的步骤用不到分组工具，
+            再钉着就是拿上一步的东西占地方（用户反馈「进了下一步，工具条还停在上一步」）。
+            面板里的按钮一个不少，只是把说明收进 title、压成两行。
+          */}
+          {GROUP_TOOL_STEPS.includes(currentKey) && (
+            <div
+              style={{
+                position: 'sticky',
+                top: stepBarH,
+                zIndex: 25,
+                background: 'var(--bg)',
+                paddingTop: 4,
+                marginTop: -4,
+                paddingBottom: 6,
+                marginBottom: 6,
+                borderBottom: '1px solid var(--border)',
+              }}
+            >
+              <div className="toolbar" style={{ gap: 6, marginBottom: 6 }}>
+                <span style={{ color: 'var(--muted)', fontSize: 12 }}>{i18n.t('k59115b55')}</span>
                 <span className="hint">
-                  点下面的产品缩略图勾选（可多选），再选择目标组移入；条码照片本身不参与移动。
-                  某张图其实是没被认出来的条码照（拍暗/被挡），勾上后点「识别为条码并拆分」。
+                  {i18n.t('kfda2afc6', {
+                    p0: scan.total,
+                    p1: scan.groups.length,
+                    p2: scan.ungrouped.length,
+                  })}
                 </span>
-                <span className="hint" style={{ marginLeft: 'auto' }}>
-                  已选 {selectedFiles.length} 张
+                <button className="btn sm" onClick={queryOms} disabled={omsQuerying || scanning}>
+                  {omsQuerying ? i18n.t('ka9119608') : i18n.t('k78d29635')}
+                </button>
+                {/* 读歪的那几张：勾上单独重读，不必整目录重扫 */}
+                {reSkuSel.size > 0 && (
+                  <button className="btn sm primary" onClick={() => void retrySku()} disabled={reSkuBusy}>
+                    {reSkuBusy ? '正在重读…' : `重试读取 SKU（${reSkuSel.size}）`}
+                  </button>
+                )}
+                <span className="hint" style={{ marginLeft: 'auto', fontSize: 11.5 }}>
+                  {i18n.t('k0600844a')}
                 </span>
               </div>
-              {applied && (
-                <div className="hint" style={{ color: 'var(--warn, #d08b2c)', marginBottom: 8 }}>
-                  文件夹已经创建：这里只改分组、不动已复制的文件；要让新分组落地，得回第 4 步重新创建文件夹。
-                </div>
-              )}
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+
+              {/* 手动分组：条码过明过暗识别失败、或自动分组切错时，用户自己勾选图片改归属 */}
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <b
+                  style={{ fontSize: 12.5 }}
+                  title="点下面的产品缩略图勾选（可多选），再选择目标组移入；条码照片本身不参与移动。某张图其实是没被认出来的条码照（拍暗/被挡），勾上后点「识别为条码并拆分」。"
+                >
+                  手动调整分组
+                </b>
+                <span
+                  className="hint"
+                  style={{
+                    fontWeight: 600,
+                    color: selectedFiles.length ? 'var(--accent, #f97316)' : undefined,
+                  }}
+                >
+                  已选 {selectedFiles.length} 张
+                </span>
                 <Select
-                  style={{ width: 260 }}
+                  style={{ width: 210 }}
                   value={moveTarget}
                   onChange={setMoveTarget}
                   options={[
@@ -3545,10 +3738,14 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                     选中全部未分组
                   </button>
                 )}
+                {applied && (
+                  <span className="hint" style={{ color: 'var(--warn, #d08b2c)', fontSize: 11.5 }}>
+                    已建夹：改完分组回第 4 步重建
+                  </span>
+                )}
               </div>
             </div>
-            )}
-          </div>
+          )}
 
           {scan.groups.map((g, i) => {
             const out = outputFolders.find((f) => f.sourceIndex === i);
@@ -3896,7 +4093,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                 </div>
               </div>
             )}
-            {codeDrift > 0 && currentKey !== 'scan' && currentKey !== 'copy' && (
+            {codeDrift > 0 && currentKey !== 'scan' && (
               <div
                 style={{
                   marginBottom: 8,
@@ -4279,13 +4476,17 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
                     className="btn ghost sm"
                     style={{ marginLeft: 'auto' }}
                     onClick={async () => {
-                      if (!(await confirmResetDownstream())) return;
+                      // 这里清的只是「报表用的另一批文件夹」：扫描批的构图 / 编号 / 入库 / 上传
+                      // 跟它无关，不能跟着一起清（以前调 resetDownstream，整批成果全没了）。
+                      const ok = await confirmDialog('清除已选的报表文件夹？', {
+                        detail:
+                          '只是不再用这批文件夹出报表；扫描批的构图 / 编号 / 入库 / 上传结果不受影响。',
+                      });
+                      if (!ok) return;
                       setManualDir('');
                       setManualFolders([]);
                       setManualNames({});
-                      // 和第 8 步那张卡上的「清除」保持一致：这批文件夹的结果跟着作废，
-                      // 否则步骤条还挂着上一批的绿勾（构图/编号/入库/上传都已完成）
-                      resetDownstream();
+                      setReported(false);
                     }}
                   >
                     清除

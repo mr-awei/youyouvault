@@ -41,16 +41,33 @@ if (!sums.length) {
   process.exit(1);
 }
 
+/** 产物目录：win-unpacked 被占用时 build-secure 会把安装包打到系统临时目录 */
+const ARTIFACT_DIR = process.env.TUKU_BUILD_DIR || BUILD_DIR;
+
 const sizeOf = (name) => {
-  try {
-    const bytes = fs.statSync(path.join(BUILD_DIR, name)).size;
-    return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`;
-  } catch {
-    return '—';
+  // 归集是 build-secure 打完包之后才做的，本脚本运行时文件可能还在临时目录里；
+  // 只查 release-build 会让表格里的大小全变成「—」
+  for (const dir of [BUILD_DIR, ARTIFACT_DIR]) {
+    try {
+      const bytes = fs.statSync(path.join(dir, name)).size;
+      return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`;
+    } catch {
+      /* 换下一个目录 */
+    }
   }
+  return '—';
 };
 
-const sha = (process.env.GITHUB_SHA || '').slice(0, 7);
+const sha =
+  (process.env.GITHUB_SHA || '').slice(0, 7) ||
+  (() => {
+    // 本地发版也要写清是哪个提交打的包：出问题时能直接 checkout 回去复现
+    try {
+      return execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+    } catch {
+      return '';
+    }
+  })();
 const refName = process.env.GITHUB_REF_NAME || `v${version}`;
 const builtAt = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
 

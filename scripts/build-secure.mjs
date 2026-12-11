@@ -155,14 +155,18 @@ function restore() {
  * @returns {Promise<string|null>} 备用输出目录（相对 ROOT），null = 用默认 release-build
  */
 async function prepareOutput() {
+  let lastErr = null;
   for (let attempt = 0; attempt < 6; attempt++) {
     try {
       fs.rmSync(UNPACKED_DIR, { recursive: true, force: true });
       return null;
     } catch (err) {
-      // 不存在也算清理成功；EBUSY/EPERM 才重试
+      // 不存在也算清理成功
       if (err?.code === 'ENOENT') return null;
-      if (!['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES'].includes(err?.code)) throw err;
+      // 不再按错误码区分：安全删除包装层抛的是无 code 的 Error，
+      // 按码过滤会让「被占用」直接冒泡成打包失败。任何清理失败都值得重试，
+      // 重试无效就换目录——反正 electron-builder 会往新目录里写。
+      lastErr = err;
       await delay(500);
     }
   }
@@ -170,7 +174,7 @@ async function prepareOutput() {
   // 它会继续盯着 E:\youyouvault 下新建的 app.asar，照样 EPERM。
   // 放到系统临时目录（工作区之外）才真正绕开。
   const fallback = path.join(os.tmpdir(), `tuku-build-${stamp}`);
-  console.warn(`[secure] win-unpacked 仍被占用，改用系统临时目录：${fallback}`);
+  console.warn(`[secure] win-unpacked 清理失败（${lastErr?.message || lastErr}），改用系统临时目录：${fallback}`);
   return fallback;
 }
 
