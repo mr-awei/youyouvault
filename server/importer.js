@@ -444,7 +444,7 @@ function writePendingPurge(map) {
 }
 
 /**
- * @returns {{removed:number, pending:number}}
+ * @returns {{removed:number, pending:number, retryAfterMs:number}}
  */
 export function purgeMissing() {
   const missing = findMissing();
@@ -461,9 +461,16 @@ export function purgeMissing() {
     else next[row.abs_path] = seen || now;
   }
   writePendingPurge(next); // 文件回来的路径自然从登记表里消失
+  // 还要等多久才能真删：前端拿它显示倒计时，否则两次点击之间毫无反馈，
+  // 用户会以为按钮坏了（v1.11.0 报的「点清理没反应」）
+  let retryAfterMs = 0;
+  for (const t of Object.values(next)) {
+    const left = Number(t) + PURGE_CONFIRM_MS - now;
+    if (left > 0 && (!retryAfterMs || left < retryAfterMs)) retryAfterMs = left;
+  }
   if (!confirmed.length) {
     invalidateMissingCache();
-    return { removed: 0, pending: Object.keys(next).length };
+    return { removed: 0, pending: Object.keys(next).length, retryAfterMs };
   }
   const del = db.prepare('DELETE FROM images WHERE id = ?');
   withTransaction(() => {
@@ -483,7 +490,7 @@ export function purgeMissing() {
     invalidateQuality(row.id);
   }
   invalidateMissingCache();
-  return { removed: confirmed.length, pending: Object.keys(next).length };
+  return { removed: confirmed.length, pending: Object.keys(next).length, retryAfterMs };
 }
 
 /**

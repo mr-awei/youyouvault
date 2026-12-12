@@ -184,9 +184,12 @@ export const enhanceAPI = {
     }>('/api/perf'),
   /** 第一次调用只登记 pending，确认文件确实不在（隔一会儿再点）才真删 */
   purgeMissing: () =>
-    request<{ ok: boolean; removed: number; pending?: number }>('/api/library/purge-missing', {
-      method: 'POST',
-    }),
+    request<{ ok: boolean; removed: number; pending?: number; retryAfterMs?: number }>(
+      '/api/library/purge-missing',
+      {
+        method: 'POST',
+      }
+    ),
   relocateMissing: () =>
     request<{ ok: boolean; relocated: number; remaining: number; unreadable: number }>(
       '/api/library/relocate-missing',

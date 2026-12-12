@@ -26,7 +26,8 @@ type Options = {
   pageRef: MutableRefObject<number>;
   load: LoadGallery;
   openItem: (item: ImageItem, pool?: ImageItem[], full?: boolean) => void;
-  refreshGallery: () => Promise<void>;
+  /** 只重拉统计/缺失数（不扫盘）；清理缺失后用它，别走整库重扫 */
+  refreshStats: () => void;
   undoEdit: () => Promise<void>;
   showToast: Toast;
 };
@@ -55,7 +56,7 @@ export function useViewActions({
   pageRef,
   load,
   openItem,
-  refreshGallery,
+  refreshStats,
   undoEdit,
   showToast,
 }: Options) {
@@ -179,8 +180,12 @@ export function useViewActions({
     } catch (err) {
       showToast((err as Error).message);
     }
-    refreshGallery();
-  }, [refreshGallery, showToast]);
+    // 别用 refreshGallery：它会 POST /api/library/scan 把整个素材盘重扫一遍，
+    // 万级库要跑几分钟，期间界面毫无变化，用户以为按钮没生效
+    refreshStats();
+    pageRef.current = 1;
+    load(1, true);
+  }, [load, pageRef, refreshStats, showToast]);
 
   const purgeMissing = useCallback(async () => {
     if (!(await confirmDialog(i18n.t('kb757ec32', { p0: missingCount })))) return;
@@ -188,16 +193,21 @@ export function useViewActions({
       const res = await api.purgeMissing();
       // 首次清理只登记不删：外接盘掉线/网盘未挂载时整库会「同时消失」，
       // 直接删就把标签备注一起没了。隔一分钟再点才真删。
-      showToast(
-        !res.removed && res.pending
-          ? `已标记 ${res.pending} 条为「疑似缺失」，确认文件真的不在了再点一次清理（约 1 分钟后）`
-          : i18n.t('kaa83c02c', { p0: res.removed })
-      );
+      if (!res.removed && res.pending) {
+        const wait = Math.max(1, Math.ceil((res.retryAfterMs || 60_000) / 1000));
+        showToast(`已登记 ${res.pending} 条「疑似缺失」，约 ${wait} 秒后再点一次才会真正删除`);
+      } else {
+        showToast(i18n.t('kaa83c02c', { p0: res.removed }));
+      }
     } catch (err) {
       showToast((err as Error).message);
     }
-    refreshGallery();
-  }, [missingCount, refreshGallery, showToast]);
+    // 记录已从库里删掉：重拉统计 + 当前页，网格里的坏卡片当场消失。
+    // 以前走 refreshGallery 的整库重扫，扫完才刷新，等于「点了没反应」
+    refreshStats();
+    pageRef.current = 1;
+    load(1, true);
+  }, [load, missingCount, pageRef, refreshStats, showToast]);
 
   /** 把选中的图片加入清单（传入 '__new__:名称' 时先建清单） */
   const addToPlaylist = useCallback(

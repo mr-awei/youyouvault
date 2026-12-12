@@ -550,7 +550,11 @@ export function register(app, ctx) {
     '/api/library/purge-missing',
     asyncRoute(async (_req, res) => {
       // 第一次点只做登记（pending），确认确实不在磁盘上之后才会真删
-      res.json({ ok: true, ...purgeMissing() });
+      const result = purgeMissing();
+      // 删除不改 MAX(id)，统计快照的「新行指纹」发现不了它 —— 不主动过期的话
+      // /api/stats 会继续返回旧张数整整 120s，侧栏数字看着像没清掉
+      expireStatsCache();
+      res.json({ ok: true, ...result });
     })
   );
 
@@ -558,7 +562,9 @@ export function register(app, ctx) {
   app.post(
     '/api/library/relocate-missing',
     asyncRoute(async (_req, res) => {
-      res.json({ ok: true, ...(await relocateMissing()) });
+      const result = await relocateMissing();
+      expireStatsCache();
+      res.json({ ok: true, ...result });
     })
   );
 

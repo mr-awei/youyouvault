@@ -245,7 +245,7 @@ export default function App() {
   } = useViewActions({
     setView, setFolderId, setFilters, setViewMode, setColWidth, setSelected, setFolders, setActiveSavedId,
     setLb, items, selected, effectiveFilters, missingCount, defaultFilters, pageRef, load, openItem,
-    refreshGallery, undoEdit, showToast,
+    refreshStats, undoEdit, showToast,
   });
 
   // effect 24：命令面板命令表 + 「卡片右键搜命令」事件桥
