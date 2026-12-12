@@ -74,7 +74,9 @@ const builtAt = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', 
 /** 上次发版以来的提交摘要；浅克隆 / 没有上一个 tag 时安静跳过 */
 function changelog() {
   try {
-    const prev = execFileSync('git', ['describe', '--tags', '--abbrev=0', 'HEAD^'], {
+    // 只认版本 tag：main 的每次推送都会重建 `rolling` 预发布并把它的 tag 挪到最新提交，
+    // 不限定 v* 的话「上次发版」会变成 rolling，区间缩成一条提交，标题也成了「rolling → vX」
+    const prev = execFileSync('git', ['describe', '--tags', '--abbrev=0', '--match', 'v*', 'HEAD^'], {
       cwd: ROOT,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
