@@ -1,6 +1,6 @@
 # 图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.11.0-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.11.1-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-系统要求与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#8-架构与数据流)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#10-常用命令)
@@ -66,7 +66,7 @@ Windows 桌面端（Electron）＋ 本地服务（Node）＋ Web UI，同一套�
 每个 Release 说明里都带有该安装包的 **SHA256**，下载后先核对：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.11.0.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.11.1.exe SHA256
 ```
 
 输出的哈希与 Release 说明里的一致才可以安装；不一致说明下载不完整或被替换，请重新下载。Release 同时附带 `SHA256SUMS.txt`（安装包、blockmap、`latest.yml` 的哈希），格式为 `sha256sum` 风格，便于批量核对。
@@ -735,21 +735,21 @@ Get-Content release-build\release-body.md
 
 ```bash
 # 1 升版本（同步 package.json 与 package-lock.json）
-npm version 1.11.0 --no-git-tag-version
+npm version 1.11.1 --no-git-tag-version
 # 2 全量验证
 npm run verify
 # 3 提交
-git add -A && git commit -m "release: v1.11.0"
+git add -A && git commit -m "release: v1.11.1"
 git push origin main
 # 4 打 tag 并只推这一个 tag（CI 会自动构建、生成 SHA256、发 Release）
-git tag v1.11.0
-git push origin v1.11.0
+git tag v1.11.1
+git push origin v1.11.1
 ```
 
 - tag 必须是 `v` + 版本号，且与 `package.json` 一致；`latest.yml`、安装包名、Release 说明都从 `package.json` 取版本
 - 不要用 `git push --tags`：会把本地所有未推 tag 一起推上去，可能误触发多次正式发布
 - CI 成功后 `/releases/latest` 就是这一版；客户端自动更新从这里取
-- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.11.0`
+- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.11.1`
 - `workflow_dispatch` 只能出 `rolling` 预发布，不能代替正式 tag
 
 ### 12.5 热更
