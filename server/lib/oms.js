@@ -69,6 +69,8 @@ export function uniqueSalesSkus(rows) {
         id: row?.id != null ? String(row.id) : row?.shootingItemId != null ? String(row.shootingItemId) : '',
         salesSku: sku,
         productName: String(row?.productName || ''),
+        createBy: String(row?.createBy || ''),
+        operator: String(row?.operator || ''),
         // 视觉拍摄页把采购单/送拍单放在 poNo / documentNo
         billNo: String(row?.documentNo || row?.poNo || row?.billNo || ''),
         shootStatus: String(row?.shootingType || row?.shootStatus || ''),
@@ -629,6 +631,21 @@ class OmsClient {
     return '';
   }
 
+  /** 设计单按完整 SKU 精确匹配，否则取最新一单 */
+  pickDesignRow(rows, skuInput = '') {
+    const list = Array.isArray(rows) ? rows : [];
+    const norm = (s) => String(s || '').trim().toUpperCase();
+    const key = norm(skuInput);
+    const byTimeDesc = (a, b) => String(b?.createTime || '').localeCompare(String(a?.createTime || ''));
+    if (key) {
+      const exact = list
+        .filter((r) => norm(r.salesSku || r.systemSku || r.sku) === key)
+        .sort(byTimeDesc)[0];
+      if (exact) return exact;
+    }
+    return [...list].sort(byTimeDesc)[0] || null;
+  }
+
   /** 用户 ID → 昵称（designProcess.createBy 是用户 ID，不是姓名） */
   async findUserName(userId) {
     const id = String(userId || '').trim();
@@ -646,7 +663,7 @@ class OmsClient {
    * 同一主 SKU 可能有多个变体/多次拍摄：优先精确匹配完整 salesSku，
    * 否则取创建时间最新的一单。查询失败由批量入口降级为空，不挡报表生成。
    */
-  async findOperatorBySku(skuInput) {
+  async findOperatorBySku(skuInput, preloadedRows = null) {
     const sku = String(skuInput || '').trim();
     if (!sku) return '';
     const cacheKey = sku.toUpperCase();
@@ -655,13 +672,10 @@ class OmsClient {
 
     const mainSku = sku.match(/^\d{4,6}/)?.[0] || '';
     if (!mainSku) return '';
-    const rows = await this.listDesignProcess(mainSku, { pageSize: 100 });
-    const norm = (s) => String(s || '').trim().toUpperCase();
-    const byTimeDesc = (a, b) => String(b?.createTime || '').localeCompare(String(a?.createTime || ''));
-    const exact = rows
-      .filter((r) => norm(r.salesSku || r.systemSku || r.sku) === cacheKey)
-      .sort(byTimeDesc)[0];
-    const row = exact || [...rows].sort(byTimeDesc)[0];
+    const rows = Array.isArray(preloadedRows)
+      ? preloadedRows
+      : await this.listDesignProcess(mainSku, { pageSize: 100 });
+    const row = this.pickDesignRow(rows, sku);
     const operator = row?.createBy ? await this.findUserName(row.createBy) : '';
     this.operatorCache.set(cacheKey, { at: Date.now(), value: operator });
     this.trimCache(this.operatorCache);
@@ -690,7 +704,11 @@ class OmsClient {
     return operators;
   }
 
-  /** 按 5 位主 SKU 查完整编码；产品名从旧接口尽力补，失败不影响编码 */
+  /**
+   * 按主 SKU 查编码/品名/发起人。
+   * 视觉拍摄页优先；该页没有已完成单据时回退设计流程全部状态。
+   * 设计单同时提供 productName 和 createBy（运营发起人）。
+   */
   async findPendingByMainSku(mainSku) {
     const sku = String(mainSku || '').trim();
     if (!sku) return { total: 0, rows: [] };
@@ -698,16 +716,40 @@ class OmsClient {
     if (cached && Date.now() - cached.at < PENDING_TTL_MS) return cached.value;
 
     const visual = await this.findVisualShootingByMainSku(sku);
-    let value = visual;
-    if (visual.total) {
-      // 视觉拍摄页常常已经带产品名，只有真的缺名字才多打一次设计单接口
-      const needName = visual.rows.some((r) => !r.productName);
-      const productName = needName ? await this.findDesignProductName(sku) : '';
-      value = {
-        total: visual.total,
-        rows: visual.rows.map((r) => ({ ...r, productName: r.productName || productName })),
-      };
+    let rows = visual.rows;
+
+    // 已拍摄/已推进的单可能不在 WMS 待拍摄列表；条码现场仍要显示品名和运营。
+    // 设计流程接口失败不影响 WMS 已查到的编码。
+    let designRows = null;
+    try {
+      designRows = await this.listDesignProcess(sku, { pageSize: 100 });
+    } catch {
+      designRows = null;
     }
+    if ((!rows || !rows.length) && designRows?.length) {
+      rows = uniqueSalesSkus(designRows);
+    }
+
+    if (designRows) {
+      await Promise.all(
+        rows.map(async (row) => {
+          const design = this.pickDesignRow(designRows, row.salesSku);
+          if (design) {
+            if (!row.productName && design.productName) row.productName = String(design.productName);
+            if (!row.createBy && design.createBy) row.createBy = String(design.createBy);
+          }
+          if (!row.operator) {
+            try {
+              row.operator = await this.findOperatorBySku(row.salesSku, designRows);
+            } catch {
+              row.operator = '';
+            }
+          }
+        })
+      );
+    }
+
+    const value = { total: rows.length, rows };
     this.pendingCache.set(sku, { at: Date.now(), value });
     this.trimCache(this.pendingCache);
     return value;

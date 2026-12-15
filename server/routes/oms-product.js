@@ -10,7 +10,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { omsClient } from '../lib/oms.js';
-import { buildWorkReport } from '../lib/work-report.js';
+import { buildWorkReport, embedFolderShot } from '../lib/work-report.js';
 import { collectImages } from '../lib/barcode-split.js';
 
 const IMAGE_EXT = /\.(jpe?g|png|webp|bmp|tiff?|heic|heif)$/i;
@@ -91,6 +91,45 @@ export async function listSkuFolders(root, depth = 1) {
   if (!rows.length && !(await readDirs(root)).length) return [await folderRow(root)];
   rows.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
   return rows;
+}
+
+/** 渲染 SKU 文件夹清单 PNG；接口预览和 Excel 内嵌共用这一份实现。 */
+export async function renderFolderShot(root, depth = 1) {
+  const rows = await listSkuFolders(root, depth);
+  const lineH = 34;
+  const top = 54;
+  const width = 900;
+  const height = top + Math.max(1, rows.length) * lineH + 28;
+  const esc = (s) =>
+    String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  const fmt = (iso) => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const lines = (rows.length ? rows : [{ sku: '（没有子文件夹）', mtime: '' }])
+    .map(
+      (r, i) =>
+        `<text x="64" y="${top + i * lineH}" font-family="Consolas, 'Microsoft YaHei', sans-serif" font-size="15" fill="#1f2937">${esc(r.sku)}</text>` +
+        `<text x="520" y="${top + i * lineH}" font-family="Consolas, 'Microsoft YaHei', sans-serif" font-size="14" fill="#4b5563">${esc(fmt(r.mtime))}</text>` +
+        `<text x="760" y="${top + i * lineH}" font-family="Consolas, 'Microsoft YaHei', sans-serif" font-size="14" fill="#4b5563">文件夹</text>`
+    )
+    .join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
+    <rect width="100%" height="100%" fill="#ffffff"/>
+    <text x="64" y="28" font-family="'Microsoft YaHei', sans-serif" font-size="16" font-weight="600" fill="#111827">文件夹</text>
+    <text x="520" y="28" font-family="'Microsoft YaHei', sans-serif" font-size="15" font-weight="600" fill="#111827">修改日期</text>
+    <text x="760" y="28" font-family="'Microsoft YaHei', sans-serif" font-size="15" font-weight="600" fill="#111827">类型</text>
+    <line x1="52" y1="38" x2="${width - 32}" y2="38" stroke="#e5e7eb" stroke-width="1"/>
+    ${lines}
+  </svg>`;
+  const buffer = await sharp(Buffer.from(svg)).png().toBuffer();
+  return { buffer, width, height, rows };
 }
 
 export function register(app, ctx) {
@@ -269,7 +308,23 @@ export function register(app, ctx) {
         }
       }
 
-      const buf = buildWorkReport({ date, rows });
+      let buf = buildWorkReport({ date, rows });
+
+      // 报表生成时直接把 SKU 文件夹清单嵌入 L 列，不让用户再手动复制截图、切 Excel 粘贴。
+      const shotDir = String(req.body?.shotDir || '').trim();
+      if (shotDir) {
+        try {
+          const shotDepth = Math.min(2, Math.max(1, Number(req.body?.shotDepth) || 1));
+          const shot = await renderFolderShot(assertDir(shotDir), shotDepth);
+          buf = await embedFolderShot(buf, shot.buffer, {
+            width: shot.width,
+            height: shot.height,
+          });
+        } catch {
+          // 截图只是报表辅助信息：目录暂时不可读/图片注入失败时仍返回 Excel，L 列保留占位。
+        }
+      }
+
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="work-report-${date}.xlsx"; filename*=UTF-8''${encodeURIComponent(`工作日报-${date}.xlsx`)}`
@@ -286,43 +341,10 @@ export function register(app, ctx) {
       const root = assertDir(String(req.query.dir || ''));
       // depth=2 用于「日期/分类/编码」这种层级：截图仍要列到 SKU 层
       const depth = Math.min(2, Math.max(1, Number(req.query.depth) || 1));
-      const rows = await listSkuFolders(root, depth);
-      const lineH = 34;
-      const top = 54;
-      const width = 900;
-      const height = top + Math.max(1, rows.length) * lineH + 28;
-      const esc = (s) =>
-        String(s || '')
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
-      const fmt = (iso) => {
-        const d = new Date(iso);
-        if (Number.isNaN(d.getTime())) return '';
-        const p = (n) => String(n).padStart(2, '0');
-        return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-      };
-      const lines = (rows.length ? rows : [{ sku: '（没有子文件夹）', mtime: '' }])
-        .map(
-          (r, i) =>
-            `<text x="64" y="${top + i * lineH}" font-family="Consolas, 'Microsoft YaHei', sans-serif" font-size="15" fill="#1f2937">${esc(r.sku)}</text>` +
-            `<text x="520" y="${top + i * lineH}" font-family="Consolas, 'Microsoft YaHei', sans-serif" font-size="14" fill="#4b5563">${esc(fmt(r.mtime))}</text>` +
-            `<text x="760" y="${top + i * lineH}" font-family="Consolas, 'Microsoft YaHei', sans-serif" font-size="14" fill="#4b5563">文件夹</text>`
-        )
-        .join('');
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
-        <rect width="100%" height="100%" fill="#ffffff"/>
-        <text x="64" y="28" font-family="'Microsoft YaHei', sans-serif" font-size="16" font-weight="600" fill="#111827">文件夹</text>
-        <text x="520" y="28" font-family="'Microsoft YaHei', sans-serif" font-size="15" font-weight="600" fill="#111827">修改日期</text>
-        <text x="760" y="28" font-family="'Microsoft YaHei', sans-serif" font-size="15" font-weight="600" fill="#111827">类型</text>
-        <line x1="52" y1="38" x2="${width - 32}" y2="38" stroke="#e5e7eb" stroke-width="1"/>
-        ${lines}
-      </svg>`;
-      const buf = await sharp(Buffer.from(svg)).png().toBuffer();
+      const { buffer } = await renderFolderShot(root, depth);
       res.setHeader('Content-Type', 'image/png');
       res.setHeader('Cache-Control', 'no-store');
-      res.send(buf);
+      res.send(buffer);
     })
   );
 }

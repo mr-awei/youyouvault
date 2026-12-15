@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
 import XLSX from 'xlsx-js-style';
-import { buildWorkReport } from '../server/lib/work-report.js';
+import { buildWorkReport, embedFolderShot } from '../server/lib/work-report.js';
 
 /** @param {Buffer} buf */
 function readSheet(buf) {
@@ -121,6 +121,28 @@ test('工作日报：运营列写入 OMS 发起人，缺省仍为空且不影响
   assert.equal(rows[0][3], '46645-W02B0001-X002R9SN9P');
   assert.equal(rows[1][2], '');
   assert.equal(rows[1][3], '46530-W02B0001-X002R9RL6V');
+});
+
+test('工作日报：文件夹截图直接注入 xlsx 的 L 列绘图层，不重新编码 PNG', async () => {
+  const buf = buildWorkReport({ date: '2026-12-15', rows: [{ sku: 'SKU-A' }] });
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const out = await embedFolderShot(buf, png, { width: 1, height: 1 });
+  const zip = await JSZip.loadAsync(out);
+
+  assert.ok(Buffer.from(await zip.file('xl/media/folder-shot.png').async('uint8array')).equals(png));
+  assert.ok(zip.file('xl/drawings/drawingFolderShot.xml'));
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml').async('string');
+  assert.match(sheetXml, /<drawing r:id="rIdFolderShotDrawing"\/>/);
+  const drawingXml = await zip.file('xl/drawings/drawingFolderShot.xml').async('string');
+  assert.match(drawingXml, /<xdr:col>11<\/xdr:col>/);
+  assert.match(drawingXml, /r:embed="rIdFolderShotImage"/);
+
+  // xlsx 结构仍可被表格库读取（图片由 Excel/WPS 渲染，社区解析器会忽略 drawing）
+  const wb = XLSX.read(out, { type: 'buffer' });
+  assert.equal(wb.SheetNames[0], '工作日报');
 });
 
 test('工作日报：所有单元格水平垂直居中', async () => {

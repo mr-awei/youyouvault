@@ -24,7 +24,7 @@ import { getApiToken } from '../api/core';
 import { useLicense } from '../app/LicenseGate';
 import { buildWorkReportTable } from '../lib/work-report-table';
 import { splitGroupsAtBarcodes, type BarcodeHit } from '../lib/barcode-group-split';
-import { confirmDialog } from '../components/Dialogs';
+import { confirmDialog, promptDialog } from '../components/Dialogs';
 import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
 import { subscribeEvents } from '../events';
 import BatchCropStudio, { type CropItem } from '../components/BatchCropStudio';
@@ -55,6 +55,8 @@ interface GroupEdit {
   omsState?: 'found' | 'multiple' | 'empty' | 'error';
   /** 产品名：单独一行，入库时作为标签写到该组每一张图片 */
   productName?: string;
+  /** 运营/发起人：来自 OMS 设计流程 createBy，仅用于报表展示 */
+  operator?: string;
 }
 
 interface UploadOutcome {
@@ -227,14 +229,12 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
    * 用户才不会觉得「19/77」和核对页的「267 张」对不上。
    */
   const scanImagesRef = useRef(0);
-  /** 用户是否手动改过拍摄日期：改过就不再被扫描结果的建议日期覆盖 */
-  const dateTouchedRef = useRef(false);
   /**
    * 用户是否手填过「日期文件夹」。
    * 这个值也会被「按同级目录学习」异步回填，学习晚到时不能把用户刚敲的名字冲掉。
    */
   const dateFolderTouchedRef = useRef(false);
-  /** 上一次扫描的源目录：换目录时把上面两个「用户改过」的标记清掉，新批次重新跟 EXIF 走 */
+  /** 上一次扫描的源目录：换目录时清掉日期文件夹的手填标记，重新学习目录格式 */
   const lastScanDirRef = useRef('');
   /**
    * 分组结构代数：拆组 / 移图 / 并图 / 重扫都会 +1。
@@ -711,6 +711,23 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setCropStudioItems([]);
   };
 
+  /** 回到未选文件夹的初始页：整页重载最不易漏掉扫描/报表/裁切等派生状态；不删磁盘文件。 */
+  const resetAllWithConfirm = async () => {
+    const phrase = '重置流程';
+    const answer = await promptDialog(
+      '返回初始状态？',
+      '',
+      `请输入或粘贴“${phrase}”后确认`,
+      { hint: '只会清空当前页面的目录选择、扫描结果和进度，不会删除源图或已生成的文件夹。' }
+    );
+    if (answer === null) return;
+    if (answer.trim() !== phrase) {
+      onToast(`确认词不一致；如需重置，请准确输入“${phrase}”`, 'info');
+      return;
+    }
+    window.location.reload();
+  };
+
   /**
    * 分组改了（移图 / 拆出条码组）之后，已经复制出来的文件夹是按旧分组落的盘，
    * applied.results 的 sourceIndex 也和新的组序对不上，入库 / 上传会拿错目录。
@@ -831,24 +848,24 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
           if (hit.total === 0) {
             return { ...edit, omsRows: [], omsState: 'empty', omsNote: i18n.t('kb70797bc') };
           }
-          if (hit.total === 1) {
-            const row = hit.rows[0];
+          if (hit.total === 1 || hit.total > 1) {
+            const exact = hit.rows.find(
+              (r) => r.salesSku.trim().toUpperCase() === edit.code.trim().toUpperCase()
+            );
+            const row = hit.total === 1 ? hit.rows[0] : exact || hit.rows[0];
             return {
               ...edit,
-              code: row.salesSku,
+              code: exact ? exact.salesSku : hit.total === 1 ? row.salesSku : edit.code || row.salesSku,
               omsRows: hit.rows,
-              omsState: 'found',
+              omsState: hit.total === 1 || exact ? 'found' : 'multiple',
               productName: row.productName || edit.productName,
-              omsNote: `${row.productName || '—'} · ${i18n.t('ka6335ea4')}`,
+              operator: row.operator || edit.operator,
+              omsNote: `${[row.productName, row.operator].filter(Boolean).join(' · ') || '—'} · ${
+                hit.total === 1 || exact ? i18n.t('ka6335ea4') : i18n.t('kfe15109b', { p0: hit.total })
+              }`,
             };
           }
-          return {
-            ...edit,
-            omsRows: hit.rows,
-            omsState: 'multiple',
-            productName: hit.rows[0]?.productName || edit.productName,
-            omsNote: i18n.t('kfe15109b', { p0: hit.total }),
-          };
+          return edit;
         })
       );
     } catch (err) {
@@ -1163,11 +1180,9 @@ const runScan = async () => {
     scanImagesRef.current = 0;
     // 新一批分组：上一批飞行中的 OMS / 重读结果一律作废
     groupsRevRef.current += 1;
-    // 换了源目录就是新一批素材：上一批手选的日期/日期文件夹名不能继续套在这批上，
-    // 否则第二天扫新目录时照片 EXIF 日期和日期文件夹都还停在前一天。
+    // 换源目录后清空旧的日期文件夹学习值；拍摄日期仍保留用户当前选择，不按 EXIF 静默覆盖。
     if (srcDir.trim() !== lastScanDirRef.current) {
       lastScanDirRef.current = srcDir.trim();
-      dateTouchedRef.current = false;
       dateFolderTouchedRef.current = false;
       setDateFolder('');
     }
@@ -1206,20 +1221,11 @@ const runScan = async () => {
           mainSku: g.code.trim().match(/^(\d{4,6})/)?.[1] || '',
         }))
       );
-      // 日期默认是「今天」，但扫描结果带的是照片 EXIF 拍摄日期：隔天早上处理昨晚的素材时，
-      // 不跟着改就会把文件夹和日报放进错误的日期。
-      // 只要用户动过拍摄日期（哪怕在日历里重选了同一天），就以用户为准：
-      // 之前只在 change 事件里记「改过」，选了同一天不会有 change，扫完还是被 EXIF 顶掉。
-      // 「日期文件夹」是否手填过是另一件事：手填只挡住学习回填，不该顺带锁死拍摄日期。
-      const keepDate = dateTouchedRef.current;
-      if (!keepDate && result.date) setDate(result.date);
-      // 日期跟着 EXIF 变了，文件夹名也要重新学：上一批的 2026-12-10 留着会把这批放进旧夹。
-      // 清空后由「按同级目录学习」按新日期补回同样的命名格式。
-      if (!keepDate && !dateFolderTouchedRef.current) setDateFolder('');
+      // 日期以用户选择为准；EXIF 日期只在日期栏提供“采用”按钮，不静默覆盖。
       // 从识别条码走完整流程：文件夹都是新建的，默认全部上传（「只上传改动过的」留给现成文件夹流程）
       setOnlyChangedUpload(false);
       if (!result.groups.length) onToast(i18n.t('k07190065'));
-      // 已配置 OMS 时顺手换成完整编码并补产品名（只取「待拍摄」）
+      // 已配置 OMS 时顺手换成完整编码，并补产品名/运营（含已推进、非待拍摄单据）
       if (omsLoggedIn) {
         const skus = [...new Set(
           result.groups
@@ -2458,31 +2464,7 @@ const runScan = async () => {
     }
   };
 
-  /** 文件夹截图复制成剪贴板图片，可直接粘到 Excel「工作成果」列；不支持时退回下载 */
-  const copyFolderShot = async () => {
-    const shotDir = manualDir || outputDateDir;
-    if (!shotDir) {
-      onToast('请先选择输出根目录，或在报表步骤选择已整理好的文件夹', 'error');
-      return;
-    }
-    const url = omsProductFolderShotUrl(shotDir, manualDir ? 1 : shotDepth);
-    try {
-      const token = await getApiToken();
-      const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const blob = await res.blob();
-      if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
-        throw new Error('当前环境不支持复制图片');
-      }
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-      onToast('文件夹截图已复制，可直接粘贴到 Excel', 'info');
-    } catch (err) {
-      onToast(`复制截图失败：${(err as Error).message}，已改为下载`, 'error');
-      downloadFile(url);
-    }
-  };
-
-  /** 第 9 步：生成工作日报 Excel（时长列留空，由用户手填） */
+  /** 第 9 步：生成工作日报 Excel（时长列留空，由用户手填；文件夹截图由服务端直接嵌入） */
   const runReport = async () => {
     if (!reportRows.length) {
       onToast('没有可导出的 SKU', 'error');
@@ -2503,11 +2485,18 @@ const runScan = async () => {
         rows = manualFolders.map((f) => ({
           sku: f.name,
           name: names[f.name] || '',
+          operator: operatorNames[f.name] || '',
           platform: platformOf(f.name),
           category: '产品/视频拍摄',
         }));
       }
-      const blob = await api.omsProductReport({ date: shootDate, rows });
+      const shotDir = manualDir || outputDateDir;
+      const blob = await api.omsProductReport({
+        date: shootDate,
+        rows,
+        shotDir: shotDir || undefined,
+        shotDepth: manualDir ? 1 : shotDepth,
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -2553,17 +2542,19 @@ const runScan = async () => {
           return {
             sku: code,
             name: edit?.productName || '',
+            operator: edit?.operator || '',
             platform: platformOf(code),
             category: '产品/视频拍摄',
           };
         })
-        .filter((r): r is { sku: string; name: string; platform: string; category: string } => !!r)
+        .filter((r): r is { sku: string; name: string; operator: string; platform: string; category: string } => !!r)
     : [];
   /** 直接选一个已整理好的文件夹时，用它下面的子文件夹名当 SKU 生成报表 */
   const manualReportRows = manualDir
     ? manualFolders.map((f) => ({
         sku: f.name,
         name: manualNames[f.name] || '',
+        operator: operatorNames[f.name] || '',
         platform: platformOf(f.name),
         category: '产品/视频拍摄',
       }))
@@ -2572,6 +2563,7 @@ const runScan = async () => {
   const folderReportRows = outputFolders.map((f) => ({
     sku: f.code,
     name: manualNames[f.code] || '',
+    operator: operatorNames[f.code] || '',
     platform: platformOf(f.code),
     category: '产品/视频拍摄',
   }));
@@ -2971,9 +2963,11 @@ const runScan = async () => {
       onToast('没有可复制的 SKU', 'error');
       return;
     }
-    // C 列运营按 OMS 设计单发起人补全；查询失败不挡复制，保留空单元格。
+    // 行内已查到/手填的运营优先；其余再批量查 OMS，查询失败不挡复制。
     let operators = operatorNames;
-    const missingOperators = reportRows.map((r) => r.sku).filter((sku) => !(sku in operators));
+    const missingOperators = reportRows
+      .filter((r) => !r.operator && !(r.sku in operators))
+      .map((r) => r.sku);
     if (missingOperators.length) {
       try {
         const res = await api.omsOperators(missingOperators);
@@ -2983,7 +2977,10 @@ const runScan = async () => {
         /* 未登录/网络异常时仍可复制 SKU、品名等其余列 */
       }
     }
-    const rowsWithOperator = reportRows.map((r) => ({ ...r, operator: operators[r.sku] || '' }));
+    const rowsWithOperator = reportRows.map((r) => ({
+      ...r,
+      operator: r.operator || operators[r.sku] || '',
+    }));
     const { aoa, html } = buildWorkReportTable(shootDate, rowsWithOperator);
     const tsv = aoa.map((r) => r.join('\t')).join('\n');
     try {
@@ -3022,6 +3019,9 @@ const runScan = async () => {
           <div className="page-sub">{i18n.t('k176cacf3')}</div>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
+          <button className="btn" onClick={resetAllWithConfirm} disabled={scanning} title="清空当前选择和进度，回到未选文件夹状态">
+            重置
+          </button>
           <button className="btn primary" onClick={runScan} disabled={scanning}>
             {scanning ? <IconRefresh /> : <IconBarcode />} {scanLabel}
           </button>
@@ -3112,17 +3112,25 @@ const runScan = async () => {
             style={{ width: 180 }}
             value={date}
             onChange={(e) => {
-              dateTouchedRef.current = true;
               setDate(e.target.value);
               // 日报文件名带日期：改了日期，上一份「已完成」就不作数了
               setReported(false);
             }}
-            // 在日历里重选了同一天不会有 change 事件；只要动过这个字段就按用户的选择算
-            onBlur={() => {
-              dateTouchedRef.current = true;
-            }}
           />
           <span className="hint">{i18n.t('k0600844a')}</span>
+          {scan?.date && scan.date !== date && (
+            <button
+              className="btn sm"
+              title="使用照片 EXIF 拍摄日期，并按该日期重新学习日期文件夹名"
+              onClick={() => {
+                setDate(scan.date);
+                if (!dateFolderTouchedRef.current) setDateFolder('');
+                setReported(false);
+              }}
+            >
+              采用照片日期 {scan.date}
+            </button>
+          )}
         </div>
 
         {/* 日期文件夹名：自动学习同级目录格式，也允许用户直接改 */}
@@ -4507,9 +4515,6 @@ const runScan = async () => {
                   <button className="btn sm" onClick={copyReportTable}>
                     复制表格
                   </button>
-                  <button className="btn sm" onClick={() => void copyFolderShot()}>
-                    复制文件夹截图
-                  </button>
                   <button
                     className="btn sm"
                     onClick={() => {
@@ -4526,6 +4531,7 @@ const runScan = async () => {
                   <button className="btn ghost sm" onClick={() => void pickManualReportDir()} disabled={applying}>
                     {manualDir ? '重新选择文件夹' : '选择已整理好的文件夹'}
                   </button>
+                  <span className="hint">生成 Excel 时会把当前文件夹清单截图直接嵌入 L 列；也可单独下载。</span>
                 </>
               )}
 
@@ -5137,7 +5143,7 @@ function GroupRow({
             </label>
           </div>
 
-          {/* 产品名单独一行：保存入库时会作为独立标签写到该组每一张图 */}
+          {/* 产品名 / 运营：产品名写入图片标签；运营进工作日报 C 列，均可手工修正 */}
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' }}>
             <span className="hint" style={{ width: 44 }}>
               {i18n.t('kc6afa029')}
@@ -5153,6 +5159,21 @@ function GroupRow({
               <span className="hint" style={{ color: 'var(--warn, #d08b2c)' }}>
                 产品名为空：Excel 品名会缺失，上传也会跳过名称核对（不挡流程，能补就补）
               </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' }}>
+            <span className="hint" style={{ width: 44 }}>
+              运营
+            </span>
+            <input
+              className="input"
+              style={{ flex: '1 1 260px' }}
+              value={edit.operator || ''}
+              onChange={(e) => onChange({ ...edit, operator: e.target.value })}
+              placeholder="OMS 设计单发起人"
+            />
+            {!String(edit.operator || '').trim() && (
+              <span className="hint">未查到运营：生成 Excel 时会再按 SKU 兜底查询</span>
             )}
           </div>
 
@@ -5217,6 +5238,8 @@ function GroupRow({
                         ...edit,
                         code: r.salesSku,
                         productName: r.productName || edit.productName,
+                        operator: r.operator || edit.operator,
+                        omsState: 'found',
                       })
                     }
                   >

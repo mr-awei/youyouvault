@@ -18,6 +18,7 @@
  * 模板里的居中与合并都依赖样式信息。
  */
 import XLSX from 'xlsx-js-style';
+import JSZip from 'jszip';
 
 const COLS = 13;
 /** 全表统一居中（与用户确认的版式一致）：水平 + 垂直都居中 */
@@ -104,4 +105,105 @@ export function buildWorkReport(input) {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, '工作日报');
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
+
+const EMU_PER_PIXEL = 9525;
+
+/**
+ * 把 PNG 浮动图片锚定到工作表 L1（文件夹截图列）。
+ * xlsx-js-style 不支持插图，这里直接向 xlsx zip 注入 drawing/media 部件；
+ * 不重新编码图片，避免二次压缩。
+ *
+ * @param {Buffer} xlsxBuffer buildWorkReport 的产物
+ * @param {Buffer} pngBuffer 原始 PNG 字节
+ * @param {{width:number,height:number,maxWidth?:number,maxHeight?:number}} size
+ * @returns {Promise<Buffer>}
+ */
+export async function embedFolderShot(xlsxBuffer, pngBuffer, { width, height, maxWidth = 360, maxHeight = 520 }) {
+  if (!Buffer.isBuffer(xlsxBuffer) || !xlsxBuffer.length) throw new Error('xlsx 内容为空');
+  if (!Buffer.isBuffer(pngBuffer) || !pngBuffer.length) return xlsxBuffer;
+
+  const sourceW = Math.max(1, Number(width) || maxWidth);
+  const sourceH = Math.max(1, Number(height) || maxHeight);
+  const scale = Math.min(1, maxWidth / sourceW, maxHeight / sourceH);
+  const cx = Math.round(sourceW * scale * EMU_PER_PIXEL);
+  const cy = Math.round(sourceH * scale * EMU_PER_PIXEL);
+
+  const zip = await JSZip.loadAsync(xlsxBuffer);
+  const sheetPath = 'xl/worksheets/sheet1.xml';
+  const sheetFile = zip.file(sheetPath);
+  if (!sheetFile) throw new Error('xlsx 缺少 worksheet');
+
+  let sheetXml = await sheetFile.async('string');
+  const drawingRid = 'rIdFolderShotDrawing';
+  if (!sheetXml.includes('<drawing ')) {
+    sheetXml = sheetXml.replace(
+      '</worksheet>',
+      `<drawing r:id="${drawingRid}"/></worksheet>`
+    );
+    zip.file(sheetPath, sheetXml);
+  }
+
+  const sheetRelsPath = 'xl/worksheets/_rels/sheet1.xml.rels';
+  const sheetRelsFile = zip.file(sheetRelsPath);
+  let sheetRels = sheetRelsFile
+    ? await sheetRelsFile.async('string')
+    : `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
+  if (!sheetRels.includes(`Id="${drawingRid}"`)) {
+    sheetRels = sheetRels.replace(
+      '</Relationships>',
+      `<Relationship Id="${drawingRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawingFolderShot.xml"/></Relationships>`
+    );
+    zip.file(sheetRelsPath, sheetRels);
+  }
+
+  const imageRid = 'rIdFolderShotImage';
+  const drawingXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <xdr:oneCellAnchor>
+    <xdr:from>
+      <xdr:col>11</xdr:col>
+      <xdr:colOff>19050</xdr:colOff>
+      <xdr:row>0</xdr:row>
+      <xdr:rowOff>19050</xdr:rowOff>
+    </xdr:from>
+    <xdr:ext cx="${cx}" cy="${cy}"/>
+    <xdr:pic>
+      <xdr:nvPicPr>
+        <xdr:cNvPr id="1024" name="文件夹截图"/>
+        <xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr>
+      </xdr:nvPicPr>
+      <xdr:blipFill>
+        <a:blip r:embed="${imageRid}"/>
+        <a:stretch><a:fillRect/></a:stretch>
+      </xdr:blipFill>
+      <xdr:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+      </xdr:spPr>
+    </xdr:pic>
+    <xdr:clientData/>
+  </xdr:oneCellAnchor>
+</xdr:wsDr>`;
+  zip.file('xl/drawings/drawingFolderShot.xml', drawingXml);
+
+  zip.file(
+    'xl/drawings/_rels/drawingFolderShot.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="${imageRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/folder-shot.png"/>
+</Relationships>`
+  );
+  zip.file('xl/media/folder-shot.png', pngBuffer);
+
+  const contentTypesPath = '[Content_Types].xml';
+  let contentTypes = await zip.file(contentTypesPath).async('string');
+  const drawingOverride =
+    '<Override PartName="/xl/drawings/drawingFolderShot.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>';
+  if (!contentTypes.includes('/xl/drawings/drawingFolderShot.xml')) {
+    contentTypes = contentTypes.replace('</Types>', `${drawingOverride}</Types>`);
+    zip.file(contentTypesPath, contentTypes);
+  }
+
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }

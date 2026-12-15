@@ -19,6 +19,9 @@ export interface OmsDesignRow {
   /** 完整编码，如 45661-Y01Y0001-QD08 */
   salesSku: string;
   productName: string;
+  /** 设计单发起人昵称（运营） */
+  operator?: string;
+  createBy?: string;
   billNo: string;
   shootStatus: string;
   status: string;
@@ -137,6 +140,8 @@ export const omsAPI = {
   omsProductReport: async (payload: {
     date: string;
     rows: { sku: string; name: string; platform: string; category?: string; operator?: string }[];
+    shotDir?: string;
+    shotDepth?: number;
   }): Promise<Blob> => {
     const token = await getApiToken();
     const res = await fetch(`${BASE}/api/oms/product/report`, {

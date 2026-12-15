@@ -52,7 +52,7 @@ export function register(app, ctx) {
     })
   );
 
-  /* 批量按 5 位主 SKU 查待拍摄完整编码 */
+  /* 批量按主 SKU 查完整编码、品名和运营发起人（含已推进单据） */
   app.post(
     '/api/oms/resolve',
     asyncRoute(async (req, res) => {
