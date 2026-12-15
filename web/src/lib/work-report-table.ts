@@ -20,6 +20,9 @@ export interface WorkReportTableRow {
 /** xlsx 也是 13 列（A..M），两边一起改 */
 export const WORK_REPORT_COLUMNS = 13;
 
+/** 与后端工作日报行高一致：15pt ≈ 20px */
+export const REPORT_ROW_HEIGHT_PX = 20;
+
 const CELL_STYLE = 'text-align:center;vertical-align:middle;';
 
 function esc(s: unknown): string {
@@ -70,10 +73,14 @@ export function buildWorkReportTable(
   const folderImageSrc = String(options.folderImage?.src || '');
   const imageWidth = Number(options.folderImage?.width) || 0;
   const imageHeight = Number(options.folderImage?.height) || 0;
+  const sizeStyle =
+    imageWidth && imageHeight
+      ? `width:${imageWidth}px;height:${imageHeight}px;object-fit:fill;`
+      : 'max-width:360px;max-height:520px;object-fit:contain;';
   const folderCellHtml = folderImageSrc
     ? `<img src="${esc(folderImageSrc)}" alt="文件夹截图"${
         imageWidth ? ` width="${imageWidth}"` : ''
-      }${imageHeight ? ` height="${imageHeight}"` : ''} style="display:block;margin:0 auto;max-width:360px;max-height:520px;object-fit:contain;"/>`
+      }${imageHeight ? ` height="${imageHeight}"` : ''} style="display:block;margin:0 auto;${sizeStyle}"/>`
     : '文件夹截图';
 
   const rowsHtml: string[] = [];
@@ -105,10 +112,15 @@ export function buildWorkReportTable(
     `<tr><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}">图片上传</td><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}">其它</td><td style="${CELL_STYLE}"></td></tr>`
   );
 
+  const colgroup = `<colgroup>${Array.from({ length: WORK_REPORT_COLUMNS }, (_, i) => {
+    const style = i === 11 && imageWidth ? ` style="width:${imageWidth}px"` : '';
+    return `<col${style}>`;
+  }).join('')}</colgroup>`;
+
   const html =
     `<html><body><table border="1" cellspacing="0" cellpadding="4" ` +
     `style="border-collapse:collapse;font-family:'Microsoft YaHei',Arial,sans-serif;font-size:12px;` +
-    `text-align:center;vertical-align:middle">${rowsHtml.join('')}</table></body></html>`;
+    `text-align:center;vertical-align:middle">${colgroup}${rowsHtml.join('')}</table></body></html>`;
 
   return { aoa, html, totalRows };
 }

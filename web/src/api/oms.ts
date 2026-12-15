@@ -68,9 +68,16 @@ const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
  * SKU 文件夹截图（工作成果列用）。
  * depth=2：输出目录是「日期/分类/编码」时，穿透分类目录，截图里仍然是 SKU 文件夹。
  */
-export function omsProductFolderShotUrl(dir: string, depth = 1) {
+export function omsProductFolderShotUrl(
+  dir: string,
+  depth = 1,
+  options: { cellRows?: number } = {}
+) {
   const q = new URLSearchParams({ dir });
   if (depth > 1) q.set('depth', String(depth));
+  if (Number.isFinite(options.cellRows) && Number(options.cellRows) >= 0) {
+    q.set('cellRows', String(options.cellRows));
+  }
   return `/api/oms/product/folder-shot?${q.toString()}`;
 }
 

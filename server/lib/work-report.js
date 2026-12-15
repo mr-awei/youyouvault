@@ -21,17 +21,32 @@ import XLSX from 'xlsx-js-style';
 import JSZip from 'jszip';
 
 const COLS = 13;
+/** Excel 行高 15pt，按 96 DPI 换算为 20px；L 合并区包含 SKU 行和“图片上传”行 */
+export const REPORT_ROW_HEIGHT_PX = 20;
+const DEFAULT_L_COL_WIDTH_PX = 151;
 /** 全表统一居中（与用户确认的版式一致）：水平 + 垂直都居中 */
 const CENTER = { alignment: { horizontal: 'center', vertical: 'center' } };
 
+/** 截图在 L 列的目标像素盒：N 个 SKU 行 + 1 个“图片上传”行，宽度按原图比例反推。 */
+export function folderShotBox(sourceWidth, sourceHeight, dataRowCount) {
+  const rows = Math.max(0, Number(dataRowCount) || 0);
+  const boxHeight = (rows + 1) * REPORT_ROW_HEIGHT_PX;
+  const boxWidth = Math.max(
+    120,
+    Math.round((boxHeight * (Number(sourceWidth) || 900)) / (Number(sourceHeight) || 1))
+  );
+  return { boxWidth, boxHeight, endRow: rows + 1 };
+}
+
 /**
- * @param {{ date: string, rows: { sku: string, name?: string, platform?: string, category?: string, operator?: string }[] }} input
+ * @param {{ date: string, rows: { sku: string, name?: string, platform?: string, category?: string, operator?: string }[], folderWidthPx?: number }} input
  * @returns {Buffer}
  */
 export function buildWorkReport(input) {
   const date = String(input.date || '');
   const rows = input.rows || [];
   const count = rows.length;
+  const folderWidthPx = Number(input.folderWidthPx) > 0 ? Math.round(Number(input.folderWidthPx)) : null;
   /** @type {any[][]} */
   const aoa = [];
 
@@ -97,7 +112,8 @@ export function buildWorkReport(input) {
     { wch: 18 }, // I 包装/安装/拆卸
     { wch: 18 }, // J 总工作时长
     { wch: 10 }, // K 进度
-    { wch: 20 }, // L 文件夹截图
+    // 有截图时按截图比例和合并区高度动态给宽，避免图片被压成小块或溢出到 M 列
+    folderWidthPx ? { wpx: folderWidthPx } : { wch: 20 }, // L 文件夹截图
     { wch: 16 }, // M 主管/组长/带教（空）
   ];
   ws['!rows'] = Array.from({ length: aoa.length }, () => ({ hpt: 15 }));
@@ -110,24 +126,25 @@ export function buildWorkReport(input) {
 const EMU_PER_PIXEL = 9525;
 
 /**
- * 把 PNG 浮动图片锚定到工作表 L1（文件夹截图列）。
+ * 把 PNG 浮动图片锚定到工作表 L 列合并区。
  * xlsx-js-style 不支持插图，这里直接向 xlsx zip 注入 drawing/media 部件；
- * 不重新编码图片，避免二次压缩。
+ * 不重新编码图片，避免二次压缩。调用方按合并区比例给出 boxWidth/boxHeight。
  *
  * @param {Buffer} xlsxBuffer buildWorkReport 的产物
  * @param {Buffer} pngBuffer 原始 PNG 字节
- * @param {{width:number,height:number,maxWidth?:number,maxHeight?:number}} size
+ * @param {{boxWidth:number, boxHeight:number, endRow:number}} box
+ *   endRow 为合并区下一行的 0 基行号（twoCellAnchor 的 to row 是排他边界）
  * @returns {Promise<Buffer>}
  */
-export async function embedFolderShot(xlsxBuffer, pngBuffer, { width, height, maxWidth = 360, maxHeight = 520 }) {
+export async function embedFolderShot(xlsxBuffer, pngBuffer, { boxWidth, boxHeight, endRow }) {
   if (!Buffer.isBuffer(xlsxBuffer) || !xlsxBuffer.length) throw new Error('xlsx 内容为空');
   if (!Buffer.isBuffer(pngBuffer) || !pngBuffer.length) return xlsxBuffer;
 
-  const sourceW = Math.max(1, Number(width) || maxWidth);
-  const sourceH = Math.max(1, Number(height) || maxHeight);
-  const scale = Math.min(1, maxWidth / sourceW, maxHeight / sourceH);
-  const cx = Math.round(sourceW * scale * EMU_PER_PIXEL);
-  const cy = Math.round(sourceH * scale * EMU_PER_PIXEL);
+  const widthPx = Math.max(1, Math.round(Number(boxWidth) || DEFAULT_L_COL_WIDTH_PX));
+  const heightPx = Math.max(1, Math.round(Number(boxHeight) || REPORT_ROW_HEIGHT_PX));
+  const toRow = Math.max(1, Math.round(Number(endRow) || 1));
+  const cx = widthPx * EMU_PER_PIXEL;
+  const cy = heightPx * EMU_PER_PIXEL;
 
   const zip = await JSZip.loadAsync(xlsxBuffer);
   const sheetPath = 'xl/worksheets/sheet1.xml';
@@ -160,18 +177,23 @@ export async function embedFolderShot(xlsxBuffer, pngBuffer, { width, height, ma
   const imageRid = 'rIdFolderShotImage';
   const drawingXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <xdr:oneCellAnchor>
+  <xdr:twoCellAnchor editAs="twoCell">
     <xdr:from>
       <xdr:col>11</xdr:col>
-      <xdr:colOff>19050</xdr:colOff>
+      <xdr:colOff>0</xdr:colOff>
       <xdr:row>0</xdr:row>
-      <xdr:rowOff>19050</xdr:rowOff>
+      <xdr:rowOff>0</xdr:rowOff>
     </xdr:from>
-    <xdr:ext cx="${cx}" cy="${cy}"/>
+    <xdr:to>
+      <xdr:col>12</xdr:col>
+      <xdr:colOff>0</xdr:colOff>
+      <xdr:row>${toRow}</xdr:row>
+      <xdr:rowOff>0</xdr:rowOff>
+    </xdr:to>
     <xdr:pic>
       <xdr:nvPicPr>
         <xdr:cNvPr id="1024" name="文件夹截图"/>
-        <xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr>
+        <xdr:cNvPicPr/>
       </xdr:nvPicPr>
       <xdr:blipFill>
         <a:blip r:embed="${imageRid}"/>
@@ -183,7 +205,7 @@ export async function embedFolderShot(xlsxBuffer, pngBuffer, { width, height, ma
       </xdr:spPr>
     </xdr:pic>
     <xdr:clientData/>
-  </xdr:oneCellAnchor>
+  </xdr:twoCellAnchor>
 </xdr:wsDr>`;
   zip.file('xl/drawings/drawingFolderShot.xml', drawingXml);
 

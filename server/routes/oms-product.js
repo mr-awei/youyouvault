@@ -10,7 +10,11 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { omsClient } from '../lib/oms.js';
-import { buildWorkReport, embedFolderShot } from '../lib/work-report.js';
+import {
+  buildWorkReport,
+  embedFolderShot,
+  folderShotBox,
+} from '../lib/work-report.js';
 import { collectImages } from '../lib/barcode-split.js';
 
 const IMAGE_EXT = /\.(jpe?g|png|webp|bmp|tiff?|heic|heif)$/i;
@@ -308,20 +312,31 @@ export function register(app, ctx) {
         }
       }
 
-      let buf = buildWorkReport({ date, rows });
-
       // 报表生成时直接把 SKU 文件夹清单嵌入 L 列，不让用户再手动复制截图、切 Excel 粘贴。
       const shotDir = String(req.body?.shotDir || '').trim();
+      let shot = null;
       if (shotDir) {
         try {
           const shotDepth = Math.min(2, Math.max(1, Number(req.body?.shotDepth) || 1));
-          const shot = await renderFolderShot(assertDir(shotDir), shotDepth);
+          shot = await renderFolderShot(assertDir(shotDir), shotDepth);
+        } catch {
+          // 截图只是报表辅助信息：目录暂时不可读时仍返回 Excel，L 列保留占位。
+          shot = null;
+        }
+      }
+
+      const box = shot ? folderShotBox(shot.width, shot.height, rows.length) : null;
+      let buf = buildWorkReport({ date, rows, folderWidthPx: box?.boxWidth });
+
+      if (shot && box) {
+        try {
           buf = await embedFolderShot(buf, shot.buffer, {
-            width: shot.width,
-            height: shot.height,
+            boxWidth: box.boxWidth,
+            boxHeight: box.boxHeight,
+            endRow: box.endRow,
           });
         } catch {
-          // 截图只是报表辅助信息：目录暂时不可读/图片注入失败时仍返回 Excel，L 列保留占位。
+          // 图片注入失败不挡 Excel 下载，L 列保留“文件夹截图”占位。
         }
       }
 
@@ -341,7 +356,16 @@ export function register(app, ctx) {
       const root = assertDir(String(req.query.dir || ''));
       // depth=2 用于「日期/分类/编码」这种层级：截图仍要列到 SKU 层
       const depth = Math.min(2, Math.max(1, Number(req.query.depth) || 1));
-      const { buffer } = await renderFolderShot(root, depth);
+      const shot = await renderFolderShot(root, depth);
+      let buffer = shot.buffer;
+      const cellRows = Number(req.query.cellRows);
+      if (Number.isFinite(cellRows) && cellRows >= 0) {
+        const box = folderShotBox(shot.width, shot.height, cellRows);
+        buffer = await sharp(buffer)
+          .resize(box.boxWidth, box.boxHeight, { fit: 'fill' })
+          .png()
+          .toBuffer();
+      }
       res.setHeader('Content-Type', 'image/png');
       res.setHeader('Cache-Control', 'no-store');
       res.send(buffer);

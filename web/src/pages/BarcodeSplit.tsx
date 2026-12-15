@@ -22,7 +22,7 @@ import {
 import { IconArrowUpRight, IconBarcode, IconCopy, IconFolder, IconRefresh } from '../components/Icons';
 import { getApiToken } from '../api/core';
 import { useLicense } from '../app/LicenseGate';
-import { buildWorkReportTable } from '../lib/work-report-table';
+import { buildWorkReportTable, REPORT_ROW_HEIGHT_PX } from '../lib/work-report-table';
 import { splitGroupsAtBarcodes, type BarcodeHit } from '../lib/barcode-group-split';
 import { confirmDialog, promptDialog } from '../components/Dialogs';
 import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
@@ -2464,6 +2464,31 @@ const runScan = async () => {
     }
   };
 
+  /** 单独复制文件夹清单截图，供用户手动粘贴到 Excel L 列；不支持剪贴板图片时退回下载。 */
+  const copyFolderShot = async () => {
+    const shotDir = manualDir || outputDateDir;
+    if (!shotDir) {
+      onToast('请先选择输出根目录，或在报表步骤选择已整理好的文件夹', 'error');
+      return;
+    }
+    const url = omsProductFolderShotUrl(shotDir, manualDir ? 1 : shotDepth, {
+      cellRows: reportRows.length,
+    });
+    try {
+      const token = await getApiToken();
+      const res = await fetch(url, token ? { headers: { Authorization: `Bearer ${token}` } } : undefined);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const CI = (window as unknown as { ClipboardItem?: typeof ClipboardItem }).ClipboardItem;
+      if (!navigator.clipboard?.write || typeof CI !== 'function') throw new Error('当前环境不支持复制图片');
+      await navigator.clipboard.write([new CI({ 'image/png': blob })]);
+      onToast('文件夹截图已复制，可粘贴到 Excel L 列');
+    } catch (err) {
+      downloadFile(url);
+      onToast(`复制截图失败：${(err as Error).message}，已改为下载`, 'error');
+    }
+  };
+
   /** 第 9 步：生成工作日报 Excel（时长列留空，由用户手填；文件夹截图由服务端直接嵌入） */
   const runReport = async () => {
     if (!reportRows.length) {
@@ -3004,9 +3029,9 @@ const runScan = async () => {
           let height: number | undefined;
           try {
             const bitmap = await createImageBitmap(blob);
-            const scale = Math.min(1, 360 / bitmap.width, 520 / bitmap.height);
-            width = Math.round(bitmap.width * scale);
-            height = Math.round(bitmap.height * scale);
+            // L 合并区高度 = SKU 行 + “图片上传”行；按截图原始比例反推宽度。
+            height = (reportRows.length + 1) * REPORT_ROW_HEIGHT_PX;
+            width = Math.max(120, Math.round((height * bitmap.width) / bitmap.height));
             bitmap.close();
           } catch {
             /* 尺寸读不到时让 Excel 按原图自适应 */
@@ -4556,23 +4581,13 @@ const runScan = async () => {
                   <button className="btn sm" onClick={copyReportTable}>
                     复制表格
                   </button>
-                  <button
-                    className="btn sm"
-                    onClick={() => {
-                      const shotDir = manualDir || outputDateDir;
-                      if (!shotDir) {
-                        onToast('请先选择输出根目录，或选择已整理好的文件夹', 'error');
-                        return;
-                      }
-                      downloadFile(omsProductFolderShotUrl(shotDir, manualDir ? 1 : shotDepth));
-                    }}
-                  >
-                    下载文件夹截图
+                  <button className="btn sm" onClick={() => void copyFolderShot()}>
+                    复制文件夹截图
                   </button>
                   <button className="btn ghost sm" onClick={() => void pickManualReportDir()} disabled={applying}>
                     {manualDir ? '重新选择文件夹' : '选择已整理好的文件夹'}
                   </button>
-                  <span className="hint">生成 Excel 时会把当前文件夹清单截图直接嵌入 L 列；也可单独下载。</span>
+                  <span className="hint">生成 Excel / 复制表格时，截图会按 L 列合并区尺寸直接放入。</span>
                 </>
               )}
 
