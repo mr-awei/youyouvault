@@ -62,10 +62,11 @@ export function useDiscardGuard(
  * 和设置页 useSettingsForm 里那段保持一致（Electron 下同样靠 beforeunload 拦）。
  * 条码拆分这种整页都在攒状态的流程没有「关闭按钮」，只能靠它兜底。
  */
-export function useBeforeUnloadGuard(dirty: boolean): void {
+export function useBeforeUnloadGuard(dirty: boolean | (() => boolean)): void {
   useEffect(() => {
-    if (!dirty) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const shouldBlock = typeof dirty === 'function' ? dirty() : dirty;
+      if (!shouldBlock) return;
       e.preventDefault();
       e.returnValue = '';
     };

@@ -67,7 +67,7 @@ export function promptDialog(
   title: string,
   value = '',
   placeholder = '',
-  opts: { password?: boolean; hint?: string } = {}
+  opts: { password?: boolean; hint?: string; dismissible?: boolean } = {}
 ): Promise<string | null> {
   return new Promise((resolve) => {
     if (dialogState().push) dialogState().push?.({ kind: 'prompt', title, value, placeholder, ...opts, resolve });

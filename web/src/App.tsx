@@ -37,6 +37,7 @@ import { useViewActions } from './app/useViewActions';
 import { usePaletteCommands } from './app/usePaletteCommands';
 import { useEnhance } from './app/useEnhance';
 import { useDialogState } from './app/useDialogState';
+import { isBarcodeFlowLocked } from '../../shared/barcode-flow-lock.mjs';
 
 /**
  * 各项浮层（导出、批注、堆叠、命令面板…）不该压在首包里：
@@ -86,6 +87,20 @@ export default function App() {
   const [activeLibId, setActiveLibId] = useState<number | null>(null);
 
   const [view, setView] = useState<View>(initialRoute.view);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  /**
+   * 唯一的应用内视图切换入口。条码流程开始后，除条码页自己的强确认重置（整页 reload）外，
+   * 其它工具/设置/浏览器后退等 setView 都在这里拦下，避免组件卸载导致半流程状态丢失。
+   */
+  const navigate = useCallback((action: View | ((prev: View) => View)) => {
+    const next = typeof action === 'function' ? action(viewRef.current) : action;
+    if (next !== 'barcode' && isBarcodeFlowLocked()) {
+      window.dispatchEvent(new Event('tuku:barcode-flow-blocked'));
+      return;
+    }
+    setView(action);
+  }, []);
   /** 打开设置时直接落到哪一节：右上角头像菜单的「设置 / 授权 / 关于软件」 */
   const [settingsSection, setSettingsSection] = useState<'general' | 'about' | 'license'>('general');
   const [filters, setFilters] = useState<Filters>(defaultFilters);
@@ -116,11 +131,11 @@ export default function App() {
   const refreshStatsRef = useRef<() => void>(() => {});
   const requestStatsRefresh = useCallback(() => refreshStatsRef.current(), []);
   const isImportingNow = useCallback(() => importingRef.current, []);
-  const showGallery = useCallback(() => setView('gallery'), []);
+  const showGallery = useCallback(() => navigate('gallery'), [navigate]);
   const openSettings = useCallback((section: 'general' | 'about' | 'license' = 'general') => {
     setSettingsSection(section);
-    setView('settings');
-  }, []);
+    navigate('settings');
+  }, [navigate]);
   /** 启动竞态 / 服务重启后，成功请求要能把顶部残留的错误条清掉 */
   const clearLoadError = useCallback(() => setLoadError(''), [setLoadError]);
 
@@ -167,13 +182,13 @@ export default function App() {
   // effect 1-3：主题立即生效 → 拉一次服务端设置 → 决定要不要自动开教程
   const {
     theme, setTheme, toggleTheme, onboarding, tourOpen, tourDone, finishOnboarding, finishTour, startTour,
-  } = useThemeAndTour({ setView });
+  } = useThemeAndTour({ setView: navigate });
 
   // effect 4-7：库列表 + 文件夹树 → 由库状态推导解锁屏 → 订阅 423 → 校验 URL 里的 folderId
   const {
     libraries, lockInfo, reloadLibraries, switchLibrary, deleteLibraryAt, onLibraryCreated,
   } = useLibraries({
-    showToast, setView, setFolderId, setFolders, setShowCreateLib, setActiveSavedId, pageRef, load,
+    showToast, setView: navigate, setFolderId, setFolders, setShowCreateLib, setActiveSavedId, pageRef, load,
     refreshStats, followImport, reloadFolders, reloadSavedFilters, libTotalRef, folders, folderId,
     activeLibId, setActiveLibId, clearLoadError,
   });
@@ -194,7 +209,7 @@ export default function App() {
 
   // effect 9-13：后台错误收口 / 本地服务状态 / 事件异常 toast / 在图库中定位
   useAppServices({
-    setLoadError, showToast, setView, setFolderId, openItem,
+    setLoadError, showToast, setView: navigate, setFolderId, openItem,
     setServiceRestarting: ui.setServiceRestarting,
     setServiceOffline: ui.setServiceOffline,
     setServiceError: ui.setServiceError,
@@ -214,7 +229,7 @@ export default function App() {
   useGallerySync({ queryKey, load, refreshStats, pageRef, contentRef, setSelected, view, activeLibId });
 
   // effect 19-20：URL ←→ 状态（push/replace）+ 浏览器后退前进
-  useRouteSync({ initialRoute, view, filters, folderId, setView, setFilters, setFolderId, setSelected });
+  useRouteSync({ initialRoute, view, filters, folderId, setView: navigate, setFilters, setFolderId, setSelected });
 
   // effect 21-22：弹窗无障碍 / 统计定时兜底 / library 事件 + job 事件里的导入进度
   useLiveData({
@@ -243,20 +258,20 @@ export default function App() {
     openPending, openTag, handleNav, onFiltersChange, openFromGrid, undoFromGrid,
     markAllSeen, relocateMissing, purgeMissing, addToPlaylist, addToFolder,
   } = useViewActions({
-    setView, setFolderId, setFilters, setViewMode, setColWidth, setSelected, setFolders, setActiveSavedId,
+    setView: navigate, setFolderId, setFilters, setViewMode, setColWidth, setSelected, setFolders, setActiveSavedId,
     setLb, items, selected, effectiveFilters, missingCount, defaultFilters, pageRef, load, openItem,
     refreshStats, undoEdit, showToast,
   });
 
   // effect 24：命令面板命令表 + 「卡片右键搜命令」事件桥
   const { paletteCommands } = usePaletteCommands({
-    theme, setTheme, setView, setFolderId, setFilters, setExportOpen, setPalette, setLb,
+    theme, setTheme, setView: navigate, setFolderId, setFilters, setExportOpen, setPalette, setLb,
     setHelpOpen: dialogs.setHelpOpen, selectAllMatching, load, refreshStats, defaultFilters,
   });
 
   /* 全局快捷键（空格快速预览 / F 快速分类 / 全选 / 删除 / 撤销）全部在 hook 里 */
   const { hoverIdRef } = useAppKeyBindings({
-    showToast, palette: ui.palette, setPalette, lb, setLb, setView, items, total, selected, setSelected,
+    showToast, palette: ui.palette, setPalette, lb, setLb, setView: navigate, items, total, selected, setSelected,
     helpOpen: dialogs.helpOpen, setHelpOpen: dialogs.setHelpOpen,
     setQuickClassifyIds: dialogs.setQuickClassifyIds, bulk, openItem, selectAllMatching, undoEdit,
   });
@@ -331,7 +346,7 @@ export default function App() {
       <TopBar
         activeLibName={activeLibName}
         view={view}
-        onView={setView}
+        onView={navigate}
         onOpenSettings={openSettings}
         toolsOpen={toolsOpen}
         onToolsOpen={setToolsOpen}
@@ -437,7 +452,7 @@ export default function App() {
               activeLibName={activeLibName}
               tourDone={tourDone === true}
               showToast={showToast}
-              setView={setView}
+              setView={navigate}
               setLb={setLb}
               setStackViewId={dialogs.setStackViewId}
               setQuickClassifyIds={dialogs.setQuickClassifyIds}
@@ -552,7 +567,7 @@ export default function App() {
         setTags={setTags}
         setTagGroups={setTagGroups}
         setSelected={setSelected}
-        setView={setView}
+        setView={navigate}
         setFolderId={setFolderId}
         setLb={setLb}
         setPendingDelete={setPendingDelete}

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { buildRoute, parseRoute, sameRoute, type RouteState } from '../lib/route';
 import type { Filters, View } from '../types';
+import { isBarcodeFlowLocked } from '../../../shared/barcode-flow-lock.mjs';
 
 type Options = {
   initialRoute: RouteState;
@@ -52,6 +53,15 @@ export function useRouteSync({
   useEffect(() => {
     const onPop = () => {
       const r = parseRoute(window.location.search);
+      // 条码流程锁定时，浏览器后退/前进也不能把流程页卸载：把地址栏推回当前流程路由。
+      if (r.view !== 'barcode' && isBarcodeFlowLocked()) {
+        const current = lastRouteRef.current;
+        const qs = buildRoute(current.view, current.filters, current.folderId);
+        const url = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+        window.history.pushState({ tukuRoute: true }, '', url);
+        window.dispatchEvent(new Event('tuku:barcode-flow-blocked'));
+        return;
+      }
       lastRouteRef.current = r;
       setFolderId(r.folderId);
       setFilters(r.filters);

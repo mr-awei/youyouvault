@@ -25,6 +25,7 @@ import { useLicense } from '../app/LicenseGate';
 import { buildWorkReportTable } from '../lib/work-report-table';
 import { folderShotLayout } from '../../../shared/work-report-layout.mjs';
 import { isOmsAuthError } from '../../../shared/oms-auth.mjs';
+import { setBarcodeFlowLocked } from '../../../shared/barcode-flow-lock.mjs';
 import { splitGroupsAtBarcodes, type BarcodeHit } from '../lib/barcode-group-split';
 import { confirmDialog, promptDialog } from '../components/Dialogs';
 import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
@@ -410,19 +411,33 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const [onlyChangedUpload, setOnlyChangedUpload] = useState(true);
 
   /**
-   * 这一页从头到尾都在攒结果（扫描分组、构图、编号、入库、上传），关窗口或刷新一下就全没了。
-   * 页面没有「关闭按钮」可拦，只能靠 beforeunload —— 和设置页同一个套路。
+   * 流程一旦开始，扫描分组、构图、编号、入库、上传等状态都只在内存里。
+   * 同时锁住院内导航和关窗/刷新；唯一例外是用户在本页右上角输入确认词后的重置 reload。
    */
-  useBeforeUnloadGuard(
+  const allowExitRef = useRef(false);
+  const flowStarted =
     !!scan ||
-      !!applied ||
-      !!ratios ||
-      !!cropReport ||
-      !!numbered ||
-      !!imported ||
-      edits.length > 0 ||
-      manualFolders.length > 0
-  );
+    !!applied ||
+    !!ratios ||
+    !!cropReport ||
+    !!numbered ||
+    !!imported ||
+    edits.length > 0 ||
+    manualFolders.length > 0;
+
+  useEffect(() => {
+    setBarcodeFlowLocked(flowStarted);
+  }, [flowStarted]);
+
+  useEffect(() => {
+    if (!flowStarted) return;
+    const onBlocked = () =>
+      onToast('流程进行中：只能点本页右上角「重置」并输入确认词退出，或重启软件', 'error');
+    window.addEventListener('tuku:barcode-flow-blocked', onBlocked);
+    return () => window.removeEventListener('tuku:barcode-flow-blocked', onBlocked);
+  }, [flowStarted, onToast]);
+
+  useBeforeUnloadGuard(() => flowStarted && !allowExitRef.current);
   /** 输出根目录落在哪个库内部（决定「已在库内就别重复入库」以及入库落位层级） */
   const [rootLib, setRootLib] = useState<{
     inside: { id: number; name: string; active: boolean; relPath: string[] } | null;
@@ -720,13 +735,19 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       '返回初始状态？',
       '',
       `请输入或粘贴“${phrase}”后确认`,
-      { hint: '只会清空当前页面的目录选择、扫描结果和进度，不会删除源图或已生成的文件夹。' }
+      {
+        hint: '只会清空当前页面的目录选择、扫描结果和进度，不会删除源图或已生成的文件夹。',
+        // 强确认框只能点显式按钮关闭；Esc/点遮罩不响应，避免误触关掉确认框。
+        dismissible: false,
+      }
     );
     if (answer === null) return;
     if (answer.trim() !== phrase) {
       onToast(`确认词不一致；如需重置，请准确输入“${phrase}”`, 'info');
       return;
     }
+    allowExitRef.current = true;
+    setBarcodeFlowLocked(false);
     window.location.reload();
   };
 
