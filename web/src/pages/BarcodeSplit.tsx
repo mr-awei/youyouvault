@@ -24,6 +24,7 @@ import { getApiToken } from '../api/core';
 import { useLicense } from '../app/LicenseGate';
 import { buildWorkReportTable } from '../lib/work-report-table';
 import { folderShotLayout } from '../../../shared/work-report-layout.mjs';
+import { isOmsAuthError } from '../../../shared/oms-auth.mjs';
 import { splitGroupsAtBarcodes, type BarcodeHit } from '../lib/barcode-group-split';
 import { confirmDialog, promptDialog } from '../components/Dialogs';
 import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
@@ -206,7 +207,7 @@ function omsPageUrl(baseUrl: string, mainSku?: string) {
  */
 export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLibName, onLibraryChanged }: Props) {
   // OMS 登录只有右上角一个入口：这里只读共享状态，登录/退出后自动跟着刷新
-  const { status: license } = useLicense();
+  const { status: license, refresh: refreshLicense } = useLicense();
   const omsLoggedIn = license?.omsLoggedIn === true;
   const [srcDir, setSrcDir] = useState('');
   const [rootDir, setRootDir] = useState('');
@@ -820,13 +821,20 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
   };
 
+  /** 登录失效：刷新授权状态并通知顶栏直接弹出登录框，避免只在卡片上留一句模糊错误 */
+  const notifyOmsLoginRequired = (message = 'OMS 登录已失效，请重新登录后再查询') => {
+    onToast(message, 'error');
+    window.dispatchEvent(new CustomEvent('tuku:oms-login-required', { detail: { message } }));
+    void refreshLicense(true);
+  };
+
   /** 用 5 位主 SKU 查 OMS 待拍摄完整编码，并合并进编码框 */
-  const runOmsQuery = async (skus: string[], skuOf: (i: number) => string) => {
+  const runOmsQuery = async (skus: string[], skuOf: (i: number) => string, force = false) => {
     if (!skus.length) return;
     const rev = groupsRevRef.current;
     setOmsQuerying(true);
     try {
-      const { results } = await api.omsResolve(skus);
+      const { results } = await api.omsResolve(skus, force);
       // 请求飞行中拆组 / 移图 / 重扫过：edits 的下标已经和发起时不是同一批组，
       // 照旧按下标回写会把 A 组的编码写到 B 组上，直接丢弃让用户重查。
       if (rev !== groupsRevRef.current) {
@@ -870,19 +878,37 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         })
       );
     } catch (err) {
-      onToast(i18n.t('k8280f081', { p0: (err as Error).message }), 'error');
+      if (isOmsAuthError(err)) {
+        notifyOmsLoginRequired((err as Error).message);
+        if (rev === groupsRevRef.current) {
+          setEdits((prev) =>
+            prev.map((edit, i) => {
+              const sku = skuOf(i);
+              if (!sku || !skus.includes(sku)) return edit;
+              return {
+                ...edit,
+                omsRows: [],
+                omsState: 'error',
+                omsNote: 'OMS 登录已失效，请重新登录后点“重查”',
+              };
+            })
+          );
+        }
+      } else {
+        onToast(i18n.t('k8280f081', { p0: (err as Error).message }), 'error');
+      }
     } finally {
       setOmsQuerying(false);
     }
   };
 
-  const queryOms = async () => {
+  const queryOms = async (targetIndex?: number) => {
     if (!scan) return;
     // 行内「重试」按钮和顶部主按钮共用这个入口：前一次还没回来就别再发一次，
     // 否则多个请求抢着写 edits，最后落在界面上的可能是更早那次的结果
     if (omsQuerying) return;
     if (!omsLoggedIn) {
-      onToast('还没有登录 OMS：请点右上角头像 →「登录 / 激活授权」，登录后本页自动同步', 'error');
+      notifyOmsLoginRequired('请先登录 OMS，登录后可单个或批量重新查询产品信息');
       return;
     }
     const skuOf = (i: number) => {
@@ -891,12 +917,17 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       // 已有完整编码时用前缀查，顺便补产品名
       return (edits[i]?.mainSku || code.match(/^(\d{4,6})/)?.[1] || '').trim();
     };
-    const skus = [...new Set(scan.groups.map((_, i) => skuOf(i)).filter((c) => /^\d{4,6}$/.test(c)))];
+    const indices =
+      Number.isInteger(targetIndex) && targetIndex! >= 0 && targetIndex! < scan.groups.length
+        ? [targetIndex!]
+        : scan.groups.map((_, i) => i);
+    const skus = [...new Set(indices.map((i) => skuOf(i)).filter((c) => /^\d{4,6}$/.test(c)))];
     if (!skus.length) {
       onToast(i18n.t('kf8b2b505'), 'error');
       return;
     }
-    await runOmsQuery(skus, skuOf);
+    // 用户手动点「查询 / 重查」：跳过服务端短缓存，确保后台刚补的品名/运营能立刻回来
+    await runOmsQuery(skus, skuOf, true);
   };
 
   /** 勾选的条码照片（key = 小写目录|文件名）：用于批量「重试读取 SKU」 */
@@ -3803,7 +3834,7 @@ const runScan = async () => {
                     p2: scan.ungrouped.length,
                   })}
                 </span>
-                <button className="btn sm" onClick={queryOms} disabled={omsQuerying || scanning}>
+                <button className="btn sm" onClick={() => void queryOms()} disabled={omsQuerying || scanning}>
                   {omsQuerying ? i18n.t('ka9119608') : i18n.t('k78d29635')}
                 </button>
                 {/* 读歪的那几张：勾上单独重读，不必整目录重扫 */}
@@ -3909,7 +3940,7 @@ const runScan = async () => {
                 dir={scan.dir}
                 edit={edits[i] || { code: g.code, skip: false }}
                 omsBaseUrl={oms?.baseUrl || ''}
-                onRetryOms={queryOms}
+                onRetryOms={(i) => void queryOms(i)}
                 omsBusy={omsQuerying}
                 onToast={onToast}
                 selectedFiles={selectedFiles}
@@ -4278,7 +4309,7 @@ const runScan = async () => {
               )}
 
               {currentKey === 'resolve' && (
-                <button className="btn primary" onClick={queryOms} disabled={omsQuerying}>
+                <button className="btn primary" onClick={() => void queryOms()} disabled={omsQuerying}>
                   {omsQuerying ? '查询中…' : '查询完整编码'}
                 </button>
               )}
@@ -4938,7 +4969,7 @@ interface GroupRowProps {
   dir: string;
   edit: GroupEdit;
   omsBaseUrl: string;
-  onRetryOms: () => void;
+  onRetryOms: (index: number) => void;
   /** 正在查询 OMS：行内「重试」跟着禁用，否则连点会并发跑好几遍全量查询 */
   omsBusy?: boolean;
   onToast: (msg: string, kind?: 'info' | 'error') => void;
@@ -5020,9 +5051,11 @@ function GroupRow({
     return () => window.removeEventListener('keydown', onKey);
   }, [preview]);
 
+  // 主 SKU 优先取 OCR 保留的 5 位；已有完整编码时从完整编码前缀补
+  const mainSku = (edit.mainSku || group.code.trim().match(/^(\d{4,6})/)?.[1] || '').trim();
+  const canQueryOms = /^\d{4,6}$/.test(mainSku);
+
   const openOms = () => {
-    // 主 SKU 优先取 OCR 保留的 5 位；已有完整编码时从完整编码前缀补
-    const mainSku = (edit.mainSku || group.code.trim().match(/^(\d{4,6})/)?.[1] || '').trim();
     // 打开视觉拍摄页时顺手把主 SKU 放进剪贴板：后台 URL 暂不读 mainSkuId 时也能直接粘贴搜索。
     // 不 await：复制是异步的，先同步 window.open，避免浏览器把新窗口当弹窗拦掉。
     if (mainSku) {
@@ -5194,6 +5227,14 @@ function GroupRow({
             >
               <IconCopy /> {i18n.t('k79d3abe9')}
             </button>
+            <button
+              className="btn sm"
+              onClick={() => onRetryOms(index)}
+              disabled={omsBusy || !canQueryOms}
+              title={canQueryOms ? `只重新查询 #${index + 1} 的完整编码、产品名和运营` : '缺少 4-6 位主 SKU，无法查询 OMS'}
+            >
+              <IconRefresh /> {omsBusy ? '查询中' : '重查产品信息'}
+            </button>
             <label className="hint" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <input
                 type="checkbox"
@@ -5350,7 +5391,7 @@ function GroupRow({
               <button className="btn sm" onClick={() => openOms()}>
                 {i18n.t('k52a0f368')}
               </button>
-              <button className="btn sm" onClick={onRetryOms} disabled={omsBusy}>
+              <button className="btn sm" onClick={() => onRetryOms(index)} disabled={omsBusy}>
                 {omsBusy ? '查询中…' : i18n.t('k132c5cdc')}
               </button>
             </div>
@@ -5359,7 +5400,7 @@ function GroupRow({
           {showError && (
             <div style={alertStyle}>
               <span>{edit.omsNote || i18n.t('k8280f081', { p0: '—' })}</span>
-              <button className="btn sm" onClick={onRetryOms} disabled={omsBusy}>
+              <button className="btn sm" onClick={() => onRetryOms(index)} disabled={omsBusy}>
                 {omsBusy ? '查询中…' : i18n.t('k132c5cdc')}
               </button>
               <button className="btn sm" onClick={() => openOms()}>

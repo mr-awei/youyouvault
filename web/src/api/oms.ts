@@ -102,10 +102,10 @@ export const omsAPI = {
       method: 'DELETE',
     }),
 
-  omsResolve: (skus: string[]) =>
+  omsResolve: (skus: string[], force = false) =>
     request<{ results: Record<string, OmsSkuResult> }>('/api/oms/resolve', {
       method: 'POST',
-      body: JSON.stringify({ skus }),
+      body: JSON.stringify({ skus, force }),
       timeoutMs: 120000,
     }),
 

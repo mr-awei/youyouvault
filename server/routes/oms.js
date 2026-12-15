@@ -63,7 +63,8 @@ export function register(app, ctx) {
       const raw = Array.isArray(req.body?.skus) ? req.body.skus : [];
       const skus = raw.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 50);
       if (!skus.length) return res.status(400).json({ error: '没有需要查询的主 SKU' });
-      const results = await omsClient.resolveMany(skus);
+      const force = req.body?.force === true;
+      const results = await omsClient.resolveMany(skus, { force });
       res.json({ results });
     })
   );

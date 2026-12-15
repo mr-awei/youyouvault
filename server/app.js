@@ -25,6 +25,7 @@ import * as enhanceJob from './enhance-job.js';
 import { liveBus } from './live-bus.js';
 import { apiAuth } from './auth.js';
 import { isActiveLibraryLocked, libraryLockGate } from './lib/library-lock.js';
+import { OMS_AUTH_ERROR_CODE, isOmsAuthError } from '../shared/oms-auth.mjs';
 import { register as registerTidy } from './routes/tidy.js';
 import { register as registerEnhance } from './routes/enhance.js';
 import { register as registerFiles } from './routes/files.js';
@@ -1067,6 +1068,12 @@ export function buildApp({ desktop = false } = {}) {
     // 请求体本身有问题（前端传了坏 JSON / 超大 body）不是 500，别让日志被这类噪音刷屏
     if (err?.type === 'entity.parse.failed') return res.status(400).json({ error: '请求体不是合法 JSON' });
     if (err?.type === 'entity.too.large') return res.status(413).json({ error: '请求体过大（上限 50MB）' });
+    if (isOmsAuthError(err)) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'OMS 登录已失效，请重新登录',
+        code: OMS_AUTH_ERROR_CODE,
+      });
+    }
 
     const status = Number(err?.status || err?.statusCode) || 500;
     console.error(`[api error] ${req.method} ${req.originalUrl || req.url}`, err);

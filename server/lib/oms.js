@@ -15,6 +15,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import OSS from 'ali-oss';
 import { DATA_DIR } from '../config.js';
+import { OMS_AUTH_ERROR_CODE, isOmsAuthError } from '../../shared/oms-auth.mjs';
 
 const DEFAULT_BASE_URL = 'https://sit.uyoyous.com';
 const API_PREFIX = '/oms-test-api';
@@ -31,6 +32,13 @@ const PENDING_TTL_MS = 120 * 1000;
 const NAME_TTL_MS = 10 * 60 * 1000;
 /** 发起人属于历史单据信息，缓存更久；批量生成日报时不要逐行打 OMS */
 const OPERATOR_TTL_MS = 30 * 60 * 1000;
+
+/** @returns {Error & { code: string }} */
+function omsAuthError(message) {
+  const err = /** @type {Error & { code: string }} */ (new Error(message));
+  err.code = OMS_AUTH_ERROR_CODE;
+  return err;
+}
 
 /** 规范化 base URL：只允许 http/https，去掉尾部斜杠 */
 export function normalizeBaseUrl(input) {
@@ -147,6 +155,8 @@ class OmsClient {
     this.session = null;
     /** @type {Promise<any>|null} */
     this.loginPromise = null;
+    /** 运行中 401 后禁止用保存的密码静默续登，必须由用户手动登录 */
+    this.authRequired = false;
     this.lastError = '';
     /** 启动时的「记住登录」只尝试一次，避免每次状态查询都去打 OMS */
     this.restored = false;
@@ -228,6 +238,7 @@ class OmsClient {
     this.accountLoaded = true;
     this.accountLoading = null;
     this.session = probe.session;
+    this.authRequired = false;
     this.lastError = '';
     return this.status();
   }
@@ -237,6 +248,7 @@ class OmsClient {
     this.accountLoaded = true;
     this.accountLoading = null;
     this.session = null;
+    this.authRequired = false;
     this.lastError = '';
     try {
       await fsp.rm(ACCOUNT_FILE, { force: true });
@@ -269,6 +281,7 @@ class OmsClient {
   /** 会话失效：清掉 token，授权层会立刻退回免费版 */
   invalidateSession(reason = 'OMS 登录已失效') {
     this.session = null;
+    this.authRequired = true;
     this.lastError = reason;
   }
 
@@ -299,6 +312,9 @@ class OmsClient {
   async login(force = false) {
     const account = await this.loadAccount();
     if (!account) throw new Error('尚未配置 OMS 账号');
+    if (!force && this.authRequired) {
+      throw omsAuthError(this.lastError || 'OMS 登录已失效，请重新登录');
+    }
     if (!force && this.session && this.session.expiresAt > Date.now()) return this.session;
     if (!force && this.loginPromise) return this.loginPromise;
 
@@ -325,7 +341,16 @@ class OmsClient {
       }
       const json = await res.json().catch(() => null);
       if (!res.ok || json?.code !== 200 || !json?.data?.access_token) {
-        throw new Error(json?.msg || `OMS 登录失败（HTTP ${res.status}）`);
+        const message = json?.msg || `OMS 登录失败（HTTP ${res.status}）`;
+        if (
+          res.status === 401 ||
+          res.status === 403 ||
+          json?.code === 401 ||
+          /用户名或密码|账号或密码|密码错误|验证码/.test(message)
+        ) {
+          throw omsAuthError(message);
+        }
+        throw new Error(message);
       }
       const expireIn = Number(json.data.expire_in) || 600;
       this.session = {
@@ -333,6 +358,7 @@ class OmsClient {
         // 提前 2 分钟过期，避免边界上刚好失效
         expiresAt: Date.now() + Math.max(60, expireIn - 120) * 1000,
       };
+      this.authRequired = false;
       this.lastError = '';
       return this.session;
     })();
@@ -342,6 +368,7 @@ class OmsClient {
       return await run;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
+      if (isOmsAuthError(err)) this.authRequired = true;
       throw err;
     } finally {
       this.loginPromise = null;
@@ -383,7 +410,7 @@ class OmsClient {
       // 网站要求重新登录 → 清掉本地 token，退回免费版。
       // 不再静默重登：否则用户不知道会话已经失效，Pro 会在后台悄悄续上。
       this.invalidateSession('OMS 登录已失效');
-      throw new Error('OMS 登录已失效，请重新登录');
+      throw omsAuthError('OMS 登录已失效，请重新登录');
     }
     if (!res.ok || json?.code !== 200) {
       throw new Error(json?.msg || `OMS 接口异常（HTTP ${res.status}）`);
@@ -709,11 +736,11 @@ class OmsClient {
    * 视觉拍摄页优先；该页没有已完成单据时回退设计流程全部状态。
    * 设计单同时提供 productName 和 createBy（运营发起人）。
    */
-  async findPendingByMainSku(mainSku) {
+  async findPendingByMainSku(mainSku, { force = false } = {}) {
     const sku = String(mainSku || '').trim();
     if (!sku) return { total: 0, rows: [] };
     const cached = this.pendingCache.get(sku);
-    if (cached && Date.now() - cached.at < PENDING_TTL_MS) return cached.value;
+    if (!force && cached && Date.now() - cached.at < PENDING_TTL_MS) return cached.value;
 
     const visual = await this.findVisualShootingByMainSku(sku);
     let rows = visual.rows;
@@ -723,7 +750,8 @@ class OmsClient {
     let designRows = null;
     try {
       designRows = await this.listDesignProcess(sku, { pageSize: 100 });
-    } catch {
+    } catch (err) {
+      if (isOmsAuthError(err)) throw err;
       designRows = null;
     }
     if ((!rows || !rows.length) && designRows?.length) {
@@ -741,7 +769,8 @@ class OmsClient {
           if (!row.operator) {
             try {
               row.operator = await this.findOperatorBySku(row.salesSku, designRows);
-            } catch {
+            } catch (err) {
+              if (isOmsAuthError(err)) throw err;
               row.operator = '';
             }
           }
@@ -756,19 +785,26 @@ class OmsClient {
   }
 
   /** 批量查询：并发 6，单个失败不影响其它 SKU */
-  async resolveMany(mainSkus) {
+  async resolveMany(mainSkus, { force = false } = {}) {
     const list = [...new Set((Array.isArray(mainSkus) ? mainSkus : []).map((s) => String(s || '').trim()).filter(Boolean))];
     /** @type {Record<string, {total:number,rows:any[],error?:string}>} */
     const results = {};
     let next = 0;
+    /** @type {unknown} */
+    let authError = null;
     const worker = async () => {
       for (;;) {
+        if (authError) return;
         const i = next++;
         if (i >= list.length) return;
         const sku = list[i];
         try {
-          results[sku] = await this.findPendingByMainSku(sku);
+          results[sku] = await this.findPendingByMainSku(sku, { force });
         } catch (err) {
+          if (isOmsAuthError(err)) {
+            authError = err;
+            return;
+          }
           results[sku] = { total: 0, rows: [], error: err instanceof Error ? err.message : String(err) };
         }
       }
@@ -776,6 +812,7 @@ class OmsClient {
     // 并发从 2 提到 6：10 个 SKU 的等待时间大致从 5 轮降到 2 轮；
     // OMS 是普通 REST 接口，6 路并发对它没有压力。
     await Promise.all(Array.from({ length: Math.min(6, list.length) }, worker));
+    if (authError) throw authError;
     return results;
   }
 }

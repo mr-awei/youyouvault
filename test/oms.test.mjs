@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildOssImageKey, normalizeBaseUrl, uniqueSalesSkus } from '../server/lib/oms.js';
+import { isOmsAuthError } from '../shared/oms-auth.mjs';
 
 test('normalizeBaseUrl：去掉尾部斜杠并保留协议', () => {
   assert.equal(normalizeBaseUrl('https://sit.uyoyous.com/'), 'https://sit.uyoyous.com');
@@ -52,4 +53,11 @@ test('buildOssImageKey：后缀去点并转小写，SKU 去空白', () => {
     buildOssImageKey('/2026/11/23/', '', 'abc', 'png'),
     'visualDesignProcess/images/2026_11_23/abc.png'
   );
+});
+
+test('isOmsAuthError：识别稳定错误码和旧版中文错误', () => {
+  assert.equal(isOmsAuthError({ code: 'OMS_SESSION_EXPIRED' }), true);
+  assert.equal(isOmsAuthError(new Error('OMS 登录已失效，请重新登录')), true);
+  assert.equal(isOmsAuthError(new Error('连接 OMS 失败：timeout')), false);
+  assert.equal(isOmsAuthError(null), false);
 });

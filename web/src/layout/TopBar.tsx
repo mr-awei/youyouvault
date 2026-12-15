@@ -56,10 +56,21 @@ export default function TopBar({
   onToast,
 }: Props) {
   // 账号常驻在右上角：头像 + 套餐状态，点开是设置 / 授权 / 关于软件
-  const { status } = useLicense();
+  const { status, refresh } = useLicense();
   const [accountOpen, setAccountOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const accountRef = useRef<HTMLDivElement | null>(null);
+
+  // 条码查询等业务请求发现 OMS 会话失效时，直接把登录框弹到用户面前。
+  useEffect(() => {
+    const onOmsLoginRequired = () => {
+      setAccountOpen(false);
+      setLoginOpen(true);
+      void refresh(true);
+    };
+    window.addEventListener('tuku:oms-login-required', onOmsLoginRequired);
+    return () => window.removeEventListener('tuku:oms-login-required', onOmsLoginRequired);
+  }, [refresh]);
 
   useEffect(() => {
     if (!accountOpen) return;
