@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { LEGACY_DIRS, DATA_DIR } from './config.js';
+import { LEGACY_DIRS } from './config.js';
 import { db, getSettings, getLibraryGeneration, getActiveLibrary, withTransaction } from './db.js';
 import { ingest, resyncImageMeta, removePhash } from './library.js';
 import * as clip from './clip.js';
@@ -368,9 +368,9 @@ function openWatcher(dir) {
   }
 }
 
-/** 找出图库中已经不在磁盘上的记录（带缩略图路径，清理时要用） */
+/** 找出图库中已经不在磁盘上的记录（带缩略图路径与 md5，清理/重定位时要用） */
 export function findMissing() {
-  const rows = db.prepare('SELECT id, abs_path, size_bytes, thumb FROM images').all();
+  const rows = db.prepare('SELECT id, abs_path, size_bytes, md5, thumb FROM images').all();
   return rows.filter((r) => !fs.existsSync(r.abs_path));
 }
 
@@ -415,93 +415,39 @@ export function getMissingCached(maxAgeMs = 60_000) {
 }
 
 /**
- * 清理「磁盘上已不存在」的记录。
+ * 清理「磁盘上已不存在」的记录 —— 点一次就做完，不让用户等一分钟再点第二次。
+ *
+ * 以前是两段式：第一次点只把路径登记进 purge-pending.json，隔 60 秒再点才真删。
+ * 用户看到的现象是「点了清理没反应，图还在、数字还在，还得掐着秒再点一次」。
+ *
+ * 现在把「安全」换成真正有效的校验，一步做完：
+ *   1. 盘位校验：记录所在盘的根目录都打不开（外接盘拔了 / 网盘没挂载）→ 一条都不删，
+ *      只回报「N 张所在磁盘未连接」。这才是当初加 60 秒宽限要防的场景，而且判定更准；
+ *   2. 自动修复：盘在、路径不在的，先按文件名 + 大小（+ MD5）在素材目录里找回来，
+ *      用户只是挪了文件夹时，记录当场复原，根本不需要删；
+ *   3. 剩下确实不在的，删记录并同步摘 pHash/CLIP 索引、删缩略图。
  *
  * 不能只 DELETE 行：缩略图会变成孤儿文件，更严重的是内存里的 pHash 索引还留着
  * 已删除的 id —— 后续查重会拿这些幽灵 id 与新图比较，把刚导入的同一张图判成
  * 「重复」并连文件一起删掉。所以删除行之后必须同步摘索引、删缩略图。
  */
-const PENDING_PURGE_FILE = path.join(DATA_DIR, 'purge-pending.json');
-/** 两次「确认缺失」之间至少隔这么久才真删：外接盘休眠/网盘未挂载会让整库瞬间「消失」 */
-const PURGE_CONFIRM_MS = 60 * 1000;
 
-function readPendingPurge() {
+/** 记录所在盘的根是否还在（外接盘拔掉 / 网盘未挂载时根目录直接不存在） */
+function rootReachable(absPath) {
+  const root = path.parse(String(absPath || '')).root;
+  if (!root) return false;
   try {
-    const obj = JSON.parse(fs.readFileSync(PENDING_PURGE_FILE, 'utf8'));
-    return obj && typeof obj === 'object' ? obj : {};
+    return fs.existsSync(root);
   } catch {
-    return {};
-  }
-}
-
-function writePendingPurge(map) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(PENDING_PURGE_FILE, JSON.stringify(map), 'utf8');
-  } catch {
-    /* 写不了就退化成「永不自动清理」，比误删一整库元数据安全 */
+    return false;
   }
 }
 
 /**
- * @returns {{removed:number, pending:number, retryAfterMs:number}}
+ * 按文件名 + 大小（+MD5）把丢失的行重新指回磁盘上的文件。
+ * @param {Array<{id:number,abs_path:string,size_bytes:number,md5?:string}>} missing
  */
-export function purgeMissing() {
-  const missing = findMissing();
-  const prev = readPendingPurge();
-  const now = Date.now();
-  const confirmed = [];
-  /** 本轮仍然缺失、且还没到确认时间的路径 → 首次发现时间 */
-  const next = {};
-  for (const row of missing) {
-    const seen = Number(prev[row.abs_path] || 0);
-    // 第一次发现只登记不删：盘掉线/未挂载时一次误清就把标签、备注、文件夹归属
-    // 全删了，原图回来也补不回来。隔一段时间再点，才认为「确实不在了」。
-    if (seen && now - seen >= PURGE_CONFIRM_MS) confirmed.push(row);
-    else next[row.abs_path] = seen || now;
-  }
-  writePendingPurge(next); // 文件回来的路径自然从登记表里消失
-  // 还要等多久才能真删：前端拿它显示倒计时，否则两次点击之间毫无反馈，
-  // 用户会以为按钮坏了（v1.11.0 报的「点清理没反应」）
-  let retryAfterMs = 0;
-  for (const t of Object.values(next)) {
-    const left = Number(t) + PURGE_CONFIRM_MS - now;
-    if (left > 0 && (!retryAfterMs || left < retryAfterMs)) retryAfterMs = left;
-  }
-  if (!confirmed.length) {
-    invalidateMissingCache();
-    return { removed: 0, pending: Object.keys(next).length, retryAfterMs };
-  }
-  const del = db.prepare('DELETE FROM images WHERE id = ?');
-  withTransaction(() => {
-    for (const row of confirmed) del.run(row.id);
-  });
-  for (const row of confirmed) {
-    if (row.thumb) {
-      try {
-        fs.rmSync(row.thumb, { force: true });
-      } catch {
-        /* 缩略图删不掉不影响记录已清理 */
-      }
-    }
-    removePhash(row.id);
-    clip.deleteEmbedding(row.id);
-    dino.deleteEmbedding(row.id);
-    invalidateQuality(row.id);
-  }
-  invalidateMissingCache();
-  return { removed: confirmed.length, pending: Object.keys(next).length, retryAfterMs };
-}
-
-/**
- * 尝试找回丢失的图片：用户可能只是移动/更换了保存文件夹。
- * 按文件名在当前保存目录中搜索，文件大小一致或唯一匹配时修复路径。
- */
-export async function relocateMissing() {
-  const missing = findMissing();
-  // 早退也要带 unreadable，保持返回值形状稳定（否则前端读不到这个字段会以为「没有读不了的文件」）
-  if (!missing.length) return { relocated: 0, remaining: 0, unreadable: 0 };
-
+async function relocateRows(missing) {
   const byName = new Map(); // 文件名(小写) -> [{ absPath, size }]
   let unreadable = 0;
   for (const file of scanLocalImages([getSettings().storageDir || LEGACY_DIRS[0]])) {
@@ -545,6 +491,92 @@ export async function relocateMissing() {
     usedPaths.add(match.absPath);
     relocated++;
   }
+  return { relocated, unreadable };
+}
+
+/**
+ * @returns {Promise<{removed:number, repaired:number, skippedOffline:number, remaining:number, unreadable:number, pending:number, retryAfterMs:number}>}
+ */
+export async function purgeMissing() {
+  const empty = {
+    removed: 0,
+    repaired: 0,
+    skippedOffline: 0,
+    remaining: 0,
+    unreadable: 0,
+    pending: 0,
+    retryAfterMs: 0,
+  };
+  const missing = findMissing();
+  if (!missing.length) {
+    invalidateMissingCache();
+    return empty;
+  }
+
+  // 1) 按盘分组：盘不在线的记录一律不动（掉线 ≠ 删除了）
+  const reachable = new Map();
+  const online = [];
+  const offline = [];
+  for (const row of missing) {
+    const root = path.parse(row.abs_path).root;
+    if (!reachable.has(root)) reachable.set(root, rootReachable(row.abs_path));
+    (reachable.get(root) ? online : offline).push(row);
+  }
+
+  // 2) 盘在、路径不在：先自动找回（挪了文件夹 / 改了保存目录的情况）
+  let repaired = 0;
+  let unreadable = 0;
+  if (online.length) {
+    const r = await relocateRows(online);
+    repaired = r.relocated;
+    unreadable = r.unreadable;
+  }
+
+  // 3) 找回之后仍然不存在 → 真删（这一次点击里就做完）。
+  //    注意必须重新按磁盘查一遍：上面 return 的是重定位之前的行（abs_path 还是旧路径），
+  //    直接拿旧对象判断会把刚找回来的记录又删掉。
+  const stillMissing = new Map(findMissing().map((row) => [row.id, row]));
+  const gone = online.map((row) => stillMissing.get(row.id)).filter(Boolean);
+  if (gone.length) {
+    const del = db.prepare('DELETE FROM images WHERE id = ?');
+    withTransaction(() => {
+      for (const row of gone) del.run(row.id);
+    });
+    for (const row of gone) {
+      if (row.thumb) {
+        try {
+          fs.rmSync(row.thumb, { force: true });
+        } catch {
+          /* 缩略图删不掉不影响记录已清理 */
+        }
+      }
+      removePhash(row.id);
+      clip.deleteEmbedding(row.id);
+      dino.deleteEmbedding(row.id);
+      invalidateQuality(row.id);
+    }
+  }
+  invalidateMissingCache();
+  return {
+    removed: gone.length,
+    repaired,
+    skippedOffline: offline.length,
+    remaining: offline.length,
+    unreadable,
+    pending: 0,
+    retryAfterMs: 0,
+  };
+}
+
+/**
+ * 尝试找回丢失的图片：用户可能只是移动/更换了保存文件夹。
+ * 按文件名在当前保存目录中搜索，文件大小一致或唯一匹配时修复路径。
+ */
+export async function relocateMissing() {
+  const missing = findMissing();
+  // 早退也要带 unreadable，保持返回值形状稳定（否则前端读不到这个字段会以为「没有读不了的文件」）
+  if (!missing.length) return { relocated: 0, remaining: 0, unreadable: 0 };
+  const { relocated, unreadable } = await relocateRows(missing);
   invalidateMissingCache();
   return { relocated, remaining: findMissing().length, unreadable };
 }

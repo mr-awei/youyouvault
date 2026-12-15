@@ -191,14 +191,13 @@ export function useViewActions({
     if (!(await confirmDialog(i18n.t('kb757ec32', { p0: missingCount })))) return;
     try {
       const res = await api.purgeMissing();
-      // 首次清理只登记不删：外接盘掉线/网盘未挂载时整库会「同时消失」，
-      // 直接删就把标签备注一起没了。隔一分钟再点才真删。
-      if (!res.removed && res.pending) {
-        const wait = Math.max(1, Math.ceil((res.retryAfterMs || 60_000) / 1000));
-        showToast(`已登记 ${res.pending} 条「疑似缺失」，约 ${wait} 秒后再点一次才会真正删除`);
-      } else {
-        showToast(i18n.t('kaa83c02c', { p0: res.removed }));
-      }
+      // 一次点击就做完：盘不在线的保留 → 其余按文件名自动找回 → 找不回的才删。
+      // 以前第一次点只登记、要隔一分钟再点一次，用户看到的是「点了没反应」。
+      const parts: string[] = [];
+      if (res.removed) parts.push(i18n.t('kaa83c02c', { p0: res.removed }));
+      if (res.repaired) parts.push(`自动找回 ${res.repaired} 条（文件被挪了位置，已重新定位）`);
+      if (res.skippedOffline) parts.push(`${res.skippedOffline} 张所在磁盘未连接，已保留记录`);
+      showToast(parts.length ? parts.join('；') : '没有需要清理的记录（文件都还在）');
     } catch (err) {
       showToast((err as Error).message);
     }

@@ -549,8 +549,9 @@ export function register(app, ctx) {
   app.post(
     '/api/library/purge-missing',
     asyncRoute(async (_req, res) => {
-      // 第一次点只做登记（pending），确认确实不在磁盘上之后才会真删
-      const result = purgeMissing();
+      // 一次点击做完：先校验盘是否在线（掉线不动），再按文件名自动找回，
+      // 最后把确实不在了的记录清掉。不再要求用户「隔一分钟再点一次」。
+      const result = await purgeMissing();
       // 删除不改 MAX(id)，统计快照的「新行指纹」发现不了它 —— 不主动过期的话
       // /api/stats 会继续返回旧张数整整 120s，侧栏数字看着像没清掉
       expireStatsCache();

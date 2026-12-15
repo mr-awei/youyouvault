@@ -114,6 +114,8 @@ export const insightAPI = {
       body: JSON.stringify({ query, limit }),
     }),
   // engine: clip = 深度特征；phash = 感知哈希（结果里带 hamming）
+  // 以图搜图要现场跑一次 CLIP/DINO 编码，模型冷启动或后台正在建索引时会排到十几秒，
+  // 20s 的默认超时会把「正在算」错报成「请求超时」——这里给足 2 分钟。
   searchByImage: (dataUrl: string, maxHamming = 10, limit = 24) =>
     request<{
       total: number;
@@ -122,6 +124,7 @@ export const insightAPI = {
     }>('/api/search/by-image', {
       method: 'POST',
       body: JSON.stringify({ image: dataUrl, maxHamming, limit }),
+      timeoutMs: 120000,
     }),
 
   // 标签管理

@@ -21,6 +21,7 @@ import { getImage, indexPhash, ingest, toDTO, translateError, writeFileAtomic } 
 import { pushEditBackup } from './undo.js';
 import { detectFocus } from './focus.js';
 import * as nd from './nondestructive.js';
+import { cropImageData, encodeCrop, snapRectToMcu } from './lossless-crop.js';
 
 /** 支持的预设裁切比例（宽:高）。orig = 保持原图比例，free = 自由框选 */
 export const CROP_RATIOS = ['free', 'orig', '1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'];
@@ -873,7 +874,8 @@ export async function bakeOps(id) {
   if (!row || !row.abs_path) throw new Error('图片不存在');
   const ops = nd.listOps(row.id);
   if (!ops.length) return { ok: true, baked: false, item: toDTO(row) };
-  const out = await nd.renderOps(row, ops, { format: nd.sourceFormat(row), quality: 95 });
+  // 落盘用最高质量档：这一步是「把裁切/调色写进原图」，用户要的是成品，不是预览
+  const out = await nd.renderOps(row, ops, { format: nd.sourceFormat(row), quality: 100 });
   const res = await persistEdit(
     row.id,
     row,
@@ -944,16 +946,18 @@ async function cropInner(id, row, opts) {
   let focusMode = '';
   const norm = opts.rect || null;
   if (norm && Number(norm.w) > 0 && Number(norm.h) > 0) {
-    // 前端框选：归一化 → 像素，夹紧到图内，至少 8px
-    const left = Math.round(clamp(Number(norm.x), 0, 0.999) * W);
-    const top = Math.round(clamp(Number(norm.y), 0, 0.999) * H);
-    const width = Math.round(clamp(Number(norm.w), 0.001, 1) * W);
-    const height = Math.round(clamp(Number(norm.h), 0.001, 1) * H);
+    // 前端框选：归一化 → 像素，夹紧到图内，至少 8px。
+    // 必须按「摆正后」的尺寸换算（vW/vH）：pipeline 里先 rotate() 再 extract，
+    // 竖拍图（orientation 5~8）用未交换的 W/H 会把框整体偏移一大截。
+    const left = Math.round(clamp(Number(norm.x), 0, 0.999) * vW);
+    const top = Math.round(clamp(Number(norm.y), 0, 0.999) * vH);
+    const width = Math.round(clamp(Number(norm.w), 0.001, 1) * vW);
+    const height = Math.round(clamp(Number(norm.h), 0.001, 1) * vH);
     rect = {
-      left: Math.min(left, W - 1),
-      top: Math.min(top, H - 1),
-      width: Math.max(8, Math.min(width, W - left)),
-      height: Math.max(8, Math.min(height, H - top)),
+      left: Math.min(left, vW - 1),
+      top: Math.min(top, vH - 1),
+      width: Math.max(8, Math.min(width, vW - left)),
+      height: Math.max(8, Math.min(height, vH - top)),
     };
   } else {
     const ratio = parseRatio(opts.ratio);
@@ -966,6 +970,9 @@ async function cropInner(id, row, opts) {
     rect = opts.center ? null : await focusRect(row.abs_path, vW, vH, ratio[0], ratio[1]);
     focusMode = rect ? 'detected' : 'center';
     if (!rect) rect = centerRect(vW, vH, ratio[0], ratio[1]);
+    // 规则框吸附到 16px 网格（最多挪 15px）：这样 1:1 / 4:3 这类程序自己定的框
+    // 也能走 jpegtran 无损裁剪，不必为了对齐去重编码。
+    rect = snapRectToMcu(rect, vW, vH);
   }
 
   // 框等于整图且不改尺寸 → 无实际裁切，直接返回（避免无意义重编码掉质量）。
@@ -1005,11 +1012,26 @@ async function cropInner(id, row, opts) {
     };
   }
 
-  let pipeline = sharp(row.abs_path, { failOn: 'none' })
-    .rotate() // 先按 EXIF 摆正（之后丢 EXIF，避免下游二次旋转）
-    .extract(rect);
-  if (resizeTo) pipeline = pipeline.resize(resizeTo.width, resizeTo.height, { fit: 'fill' });
-  const { data, info } = await encode(pipeline, format);
+  // 写回：只裁像素，不压画质。
+  //  - 不需要重采样且是 JPEG 且框落在 iMCU 网格上 → jpegtran DCT 级裁剪，像素零损失；
+  //  - 其余情况 → q100 + 4:4:4（视觉无损），EXIF/DPI/ICC 一并带走。
+  // 以前这里统一走 encode()（q95 + mozjpeg），一张 8MB 的原图裁完只剩几百 KB，
+  // DPI 也从 350 掉成 96 —— 裁一刀等于重新压了一次图。
+  let data;
+  let info;
+  if (resizeTo) {
+    const pipeline = sharp(row.abs_path, { failOn: 'none' })
+      .rotate() // 先按 EXIF 摆正
+      .extract(rect)
+      .resize(resizeTo.width, resizeTo.height, { fit: 'fill' });
+    const r = await encodeCrop(pipeline, format);
+    data = r.data;
+    info = r.info;
+  } else {
+    const r = await cropImageData(row.abs_path, rect, { format });
+    data = r.data;
+    info = { width: r.width, height: r.height };
+  }
   const out = await persistEdit(id, row, data, info, opts, 'crop');
   return focusMode ? { ...out, focus: focusMode } : out;
 }

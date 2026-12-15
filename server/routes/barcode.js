@@ -25,6 +25,7 @@ import {
 import { DATA_DIR } from '../config.js';
 import { suggestDateFolder } from '../lib/barcode-naming.js';
 import { applyAdjust, applyRaw, buildLuts, encode, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
+import { cropFileInPlace, encodeCrop, snapRectToMcu } from '../lib/lossless-crop.js';
 import { edgeFallback } from '../lib/edge-fallback.js';
 import { previewCacheFile, readPreview, writePreview } from '../preview-cache.js';
 
@@ -399,13 +400,16 @@ async function imageSize(abs) {
 async function cropAndReplace(abs, left, top, width, height, tag) {
   const ext = path.extname(abs).toLowerCase();
   const dir = path.dirname(abs);
+  const rect = { left, top, width, height };
   if (HEIC_EXT.has(ext)) {
     const img = await heifSharp(abs);
     if (!img) throw new Error('HEIC 解码失败，请手动裁剪这张图');
     const out = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
     const tmp = path.join(dir, `.crop-${Date.now()}-${tag}.jpg`);
     try {
-      await img.extract({ left, top, width, height }).jpeg({ quality: 92 }).toFile(tmp);
+      // HEIC 只能解码后重新编码，用「视觉无损」档，别在裁切这一步再压一次
+      const { data } = await encodeCrop(img.extract(rect), 'jpeg');
+      await fsp.writeFile(tmp, data);
       await fsp.rm(abs, { force: true });
       await fsp.rename(tmp, out);
     } catch (err) {
@@ -414,9 +418,10 @@ async function cropAndReplace(abs, left, top, width, height, tag) {
     }
     return path.basename(out);
   }
-  const tmp = path.join(dir, `.crop-${Date.now()}-${tag}${ext}`);
-  await sharp(abs, { failOn: 'none' }).rotate().extract({ left, top, width, height }).toFile(tmp);
-  await replaceImage(tmp, abs);
+  // 只裁像素：JPEG 对齐时走 jpegtran 无损裁剪（像素零损失、EXIF/DPI 原样），
+  // 否则 q100 + 4:4:4。以前这里是 sharp 的默认编码（JPEG 80），
+  // 一张 8MB 的机器图裁完只剩 700 多 KB，DPI 还从 350 掉成 96。
+  await cropFileInPlace(abs, rect, { tag, replace: replaceImage });
   return path.basename(abs);
 }
 
@@ -582,10 +587,14 @@ async function composeAndReplace(abs, rect, color, masks, tag) {
   const tmp = path.join(dir, `.crop-${Date.now()}-${tag}${outExt}`);
   const pipeline = sharp(composed);
   try {
-    if (outExt === '.png') await pipeline.png({ compressionLevel: 9 }).toFile(tmp);
-    else if (outExt === '.webp') await pipeline.webp({ quality: 95 }).toFile(tmp);
-    else if (outExt === '.avif') await pipeline.avif({ quality: 60 }).toFile(tmp);
-    else await pipeline.jpeg({ quality: 92, mozjpeg: true }).toFile(tmp);
+    // 扩图/补色必须重新合成，只能在编码这一档把损失压到最小（q100 + 4:4:4），
+    // 同时接住原图的 DPI —— 以前这里固定 92，纯内裁又会掉到 sharp 默认的 80。
+    const density = isHeic ? 0 : Number((await sharp(abs, { failOn: 'none' }).metadata().catch(() => null))?.density) || 0;
+    const enc = density ? pipeline.withMetadata({ density }) : pipeline;
+    if (outExt === '.png') await enc.png({ compressionLevel: 9 }).toFile(tmp);
+    else if (outExt === '.webp') await enc.webp({ quality: 100, smartSubsample: false }).toFile(tmp);
+    else if (outExt === '.avif') await enc.avif({ quality: 90 }).toFile(tmp);
+    else await enc.jpeg({ quality: 100, chromaSubsampling: '4:4:4' }).toFile(tmp);
     if (isHeic) {
       const out = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
       await fsp.rm(abs, { force: true });
@@ -1197,9 +1206,19 @@ export function register(app, ctx) {
             }
             const side = Math.min(width, height);
             if (width === side && height === side) continue;
-            const left = Math.floor((width - side) / 2);
-            const top = Math.floor((height - side) / 2);
-            const finalName = await cropAndReplace(abs, left, top, side, side, cropped.length);
+            // 居中 1:1 是规则框：吸附到 16px 网格（最多挪 15px），
+            // 这样几千张图的批量裁剪每张都是无损裁剪，而不是重编码。
+            const c = snapRectToMcu(
+              {
+                left: Math.floor((width - side) / 2),
+                top: Math.floor((height - side) / 2),
+                width: side,
+                height: side,
+              },
+              width,
+              height
+            );
+            const finalName = await cropAndReplace(abs, c.left, c.top, c.width, c.height, cropped.length);
             cropped.push(finalName);
           } catch (err) {
             errors.push({ file: String(name), error: err instanceof Error ? err.message : String(err) });

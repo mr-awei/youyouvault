@@ -182,14 +182,24 @@ export const enhanceAPI = {
       thumbs: { pending: number; running: number };
       previews: { pending: number; running: number; fg: number };
     }>('/api/perf'),
-  /** 第一次调用只登记 pending，确认文件确实不在（隔一会儿再点）才真删 */
+  /** 一次点击做完：盘掉线的记录保留，其余先按文件名自动找回，找不回的清掉 */
   purgeMissing: () =>
-    request<{ ok: boolean; removed: number; pending?: number; retryAfterMs?: number }>(
-      '/api/library/purge-missing',
-      {
-        method: 'POST',
-      }
-    ),
+    request<{
+      ok: boolean;
+      removed: number;
+      repaired?: number;
+      skippedOffline?: number;
+      remaining?: number;
+      unreadable?: number;
+      /** @deprecated 已不再两段式，恒为 0 */
+      pending?: number;
+      /** @deprecated 已不再两段式，恒为 0 */
+      retryAfterMs?: number;
+    }>('/api/library/purge-missing', {
+      method: 'POST',
+      // 清理会顺带扫素材目录做自动找回，万级库要几秒，别按默认 20s 掐断
+      timeoutMs: 120000,
+    }),
   relocateMissing: () =>
     request<{ ok: boolean; relocated: number; remaining: number; unreadable: number }>(
       '/api/library/relocate-missing',

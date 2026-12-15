@@ -305,7 +305,15 @@ export async function renderOps(row, ops, opts = {}) {
     return { data: r.data, width: r.info.width, height: r.info.height };
   }
   const r = await pipeline
-    .jpeg({ quality, mozjpeg: true, progressive: true })
+    // quality=100 时切到 4:4:4 且关掉 mozjpeg（trellis 在这一档只拖时间不省体积）：
+    // 「应用到底片」要把裁切/调色写成成品，这一档等于视觉无损，不能再用 92 那种预览档。
+    .jpeg({
+      quality,
+      mozjpeg: quality < 100,
+      progressive: true,
+      // 4:4:4 = 不做色度抽样（成品档）；预览档仍用 4:2:0 省体积
+      ...(quality >= 100 ? { chromaSubsampling: '4:4:4' } : {}),
+    })
     .toBuffer({ resolveWithObject: true });
   return { data: r.data, width: r.info.width, height: r.info.height };
 }
