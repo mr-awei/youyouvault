@@ -15,8 +15,9 @@ import { ingest, setTags } from '../library.js';
 import { assertWritableDir } from '../lib/safe-path.js';
 import { decodeHeifFile, heifSharp } from '../lib/heif.js';
 import {
+  CODE_DIR_RE as BARCODE_CODE_DIR_RE,
+  listImagesDeep,
   naturalCompare,
-  naturalSort,
   readLabelPhoto,
   safeCodeName,
   scanDir,
@@ -24,9 +25,9 @@ import {
 } from '../lib/barcode-split.js';
 import { DATA_DIR } from '../config.js';
 import { suggestDateFolder } from '../lib/barcode-naming.js';
-import { applyAdjust, applyRaw, buildLuts, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
+import { applyAdjust, applyRaw, buildLuts, centerRect, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
 import { cropFileInPlace, snapRectToMcu } from '../lib/lossless-crop.js';
-import { encodeBest, encodePreview } from '../lib/image-encode.js';
+import { encodeBest, encodePreview, formatOfExt as formatOfExtName } from '../lib/image-encode.js';
 import { edgeFallback } from '../lib/edge-fallback.js';
 import { previewCacheFile, readPreview, writePreview } from '../preview-cache.js';
 
@@ -35,13 +36,9 @@ const RASTER = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff
 const HEIC_EXT = new Set(['.heic', '.heif']);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-/** 扩展名 → 编码格式名（HEIC/BMP 由调用方另行落到 jpeg） */
+/** 扩展名 → 编码格式名（唯一实现是 image-encode 的对照表；HEIC/BMP 由调用方另行落到 jpeg） */
 function formatOfExt(ext) {
-  if (ext === '.png') return 'png';
-  if (ext === '.webp') return 'webp';
-  if (ext === '.avif') return 'avif';
-  if (ext === '.tif' || ext === '.tiff') return 'tiff';
-  return 'jpeg';
+  return formatOfExtName(ext) || 'jpeg';
 }
 
 /**
@@ -198,33 +195,15 @@ function assertFolder(input, label = '编码文件夹') {
 
 /**
  * 递归列图：返回相对 dir 的路径（用 / 分隔，前端缩略图与 path.resolve 都能直接用）。
- * 拍摄素材常按机位/批次分子目录，只读一层会把子目录里的图当成不存在。
+ * 实现只有一份（lib/barcode-split.js 的 listImagesDeep），这里只负责「编码夹要不要往下钻」。
  */
 async function listImageFilesDeep(dir) {
-  const out = [];
-  // 产品夹里如果还套着「编码样子」的子目录，那是别人的产品（收集夹结构），
-  // 不能算进这一夹：否则 1:1 检查、编号、入库都会把两个编码的图混在一起。
-  const skipNestedCodes = CODE_DIR_RE.test(path.basename(dir));
-  const walk = async (absDir, relDir) => {
-    let entries;
-    try {
-      entries = await fsp.readdir(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (e.name.startsWith('.')) continue;
-      const rel = relDir ? `${relDir}/${e.name}` : e.name;
-      if (e.isDirectory()) {
-        if (skipNestedCodes && CODE_DIR_RE.test(e.name)) continue;
-        await walk(path.join(absDir, e.name), rel);
-      } else if (e.isFile() && RASTER.has(path.extname(e.name).toLowerCase())) {
-        out.push(rel);
-      }
-    }
-  };
-  await walk(dir, '');
-  return naturalSort(out);
+  const files = await listImagesDeep(dir, {
+    // 产品夹里如果还套着「编码样子」的子目录，那是别人的产品（收集夹结构），
+    // 不能算进这一夹：否则 1:1 检查、编号、入库都会把两个编码的图混在一起。
+    skipNestedCodeDirs: CODE_DIR_RE.test(path.basename(dir)),
+  });
+  return files.map((f) => f.rel);
 }
 
 /** 删掉已经空了的子目录（不含 dir 自己），非空或被占用就留着 */
@@ -291,35 +270,17 @@ const SKIP_SUBDIR_RE = /^(node_modules|@eadir|system volume information|\$recycl
 /**
  * 编码夹（45661-Y01Y0001-QD08）：哪怕图都放在机位子目录里也算同一个产品。
  * 后半段必须带字母 —— 否则 2026-10-28 这种日期夹会被误认成编码，整批产品夹都被它挡住。
+ * 定义在 lib/barcode-split.js（列图逻辑只有那一份），这里 re-export 保持既有引用。
  */
-const CODE_DIR_RE = /^\d{4,6}(?:-[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*)+$/;
+const CODE_DIR_RE = BARCODE_CODE_DIR_RE;
 
 /**
- * 递归数图片张数（只数不建对象）：产品文件夹里的图可能还按机位分了子目录。
- * skipNestedCodes：把「编码样子目录」当成别人的产品跳过去（收集夹里套着多个编码时用）。
+ * 递归数图片张数（只数不建对象）：直接复用同一套列图逻辑，
+ * 以前这里另写了一份 walk，两边的跳过规则一开始就走偏了。
  */
 async function countImagesDeep(dir, { skipNestedCodes = false } = {}) {
-  let n = 0;
-  const walk = async (absDir) => {
-    let entries;
-    try {
-      entries = await fsp.readdir(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (e.name.startsWith('.')) continue;
-      if (e.isDirectory()) {
-        if (SKIP_SUBDIR_RE.test(e.name)) continue;
-        if (skipNestedCodes && CODE_DIR_RE.test(e.name)) continue;
-        await walk(path.join(absDir, e.name));
-      } else if (e.isFile() && RASTER.has(path.extname(e.name).toLowerCase())) {
-        n++;
-      }
-    }
-  };
-  await walk(dir);
-  return n;
+  const files = await listImagesDeep(dir, { skipNestedCodeDirs: skipNestedCodes });
+  return files.length;
 }
 
 /**
@@ -786,6 +747,18 @@ async function moveStaleFiles(folder, destFiles, dateDir, folderName) {
  * 已经登记过的路径（重复保存）只补标签/文件夹，不重复入库。
  */
 async function importImageToFolder(absPath, folderId, tags, generation) {
+  // 路径已在库里（重复入库 / 建夹时入过、入库步再点一次）：只补标签和文件夹关联。
+  // 必须放在 ingest 前面：ingest 即使 INSERT OR IGNORE 失败，也已经做了整图解码和
+  // 全文件 MD5 —— 实测 4926 张 / 26.5GB 全部重复时还要白读一遍盘、等 5 分多钟。
+  const attachExisting = (row) => {
+    const merged = mergeTags(row.tags, tags);
+    setTags(row.id, merged);
+    linkImageToFolder(row.id, folderId);
+    return { ok: true, id: row.id, duplicate: true };
+  };
+  const known = db.prepare('SELECT id, tags FROM images WHERE abs_path = ?').get(absPath);
+  if (known?.id) return attachExisting(known);
+
   let result;
   try {
     result = await ingest({
@@ -807,15 +780,33 @@ async function importImageToFolder(absPath, folderId, tags, generation) {
     linkImageToFolder(result.id, folderId);
     return { ok: true, id: result.id, duplicate: false };
   }
-  // 路径已经在库里（重复保存）：找到原记录，合并标签并重新挂文件夹
+  // 并发导入时另一条流程（目录监听 / 批量导入）刚好先插入：找到原记录合并标签并挂文件夹
   const row = db.prepare('SELECT id, tags FROM images WHERE abs_path = ?').get(absPath);
-  if (row?.id) {
-    const merged = mergeTags(row.tags, tags);
-    setTags(row.id, merged);
-    linkImageToFolder(row.id, folderId);
-    return { ok: true, id: row.id, duplicate: true };
-  }
+  if (row?.id) return attachExisting(row);
   return { ok: false, error: result?.reason || '入库失败' };
+}
+
+/**
+ * 条码组 → 图库虚拟目录 + 标签。
+ * 「建夹时顺手入库」和「建完夹再点入库」是同一个落点，只允许这一套拼法，
+ * 否则两条路的文件夹层级 / 标签规则会慢慢漂移。
+ * @param {number|null} dateFolderId 日期层文件夹 id
+ * @param {{sub?:string, folderName:string, productName?:string, code?:string, mainSku?:string}} g
+ *   sub 为已按路径段清洗、用 / 连接的多级分类（可为空）
+ */
+function barcodeLibraryTarget(dateFolderId, g) {
+  const sub = String(g.sub || '');
+  const libraryFolderId = ensureFolderPath(
+    dateFolderId,
+    sub ? `${sub}/${g.folderName}` : g.folderName
+  );
+  const mainSku = cleanTag(g.mainSku) || String(g.code || '').match(/^(\d{4,6})/)?.[1] || '';
+  const tags = [
+    ...new Set(
+      [cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean)
+    ),
+  ];
+  return { libraryFolderId, tags };
 }
 
 export function register(app, ctx) {
@@ -826,6 +817,21 @@ export function register(app, ctx) {
   /* 扫描源目录：判黄 + OCR + 分组，不写任何文件。
    * 带 scanId 时通过 SSE 推「已处理 X/Y」，并可用 /api/barcode/scan/cancel 中途停掉。 */
   const scanJobs = new Map();
+  /**
+   * 扫描结果按 scanId 暂存。
+   * 5000 张的目录光 OCR 就要十几分钟，前端 HTTP 一定先超时 —— 以前超时等于这次扫描白做，
+   * 用户得再点一遍、再等一遍。现在结果留在这里，前端超时后改问
+   * GET /api/barcode/scan/result 取回，点一次就够。
+   */
+  const scanResults = new Map();
+  const SCAN_RESULT_TTL = 60 * 60 * 1000;
+  const rememberScan = (scanId, payload) => {
+    scanResults.set(scanId, { ...payload, at: Date.now() });
+    for (const [k, v] of scanResults) {
+      if (Date.now() - v.at > SCAN_RESULT_TTL) scanResults.delete(k);
+    }
+    while (scanResults.size > 6) scanResults.delete(scanResults.keys().next().value);
+  };
   app.post(
     '/api/barcode/scan',
     asyncRoute(async (req, res) => {
@@ -849,17 +855,39 @@ export function register(app, ctx) {
           onProgress: (p) => emit(p),
         });
         emit({ phase: 'done', done: 1, total: 1 });
+        rememberScan(scanId, { result });
         res.json(result);
       } catch (err) {
         if (err instanceof ScanCancelledError || err?.name === 'ScanCancelledError') {
           emit({ phase: 'cancelled', done: 0, total: 0 });
+          rememberScan(scanId, { cancelled: true });
           return res.status(499).json({ error: '扫描已取消', code: 'cancelled' });
         }
         emit({ phase: 'error', done: 0, total: 0 });
+        rememberScan(scanId, { error: err instanceof Error ? err.message : String(err) });
         throw err;
       } finally {
         scanJobs.delete(scanId);
       }
+    })
+  );
+
+  /* 取回已扫完的结果：前端请求超时后用 scanId 来这里续取（done=false 表示还在跑） */
+  app.get(
+    '/api/barcode/scan/result',
+    asyncRoute(async (req, res) => {
+      const scanId = String(req.query?.scanId || '').slice(0, 64);
+      if (!scanId) return res.status(400).json({ error: '缺少 scanId' });
+      const hit = scanResults.get(scanId);
+      const running = scanJobs.has(scanId);
+      if (!hit) return res.json({ done: false, running });
+      res.json({
+        done: true,
+        running,
+        cancelled: hit.cancelled === true,
+        error: hit.error || '',
+        result: hit.result || null,
+      });
     })
   );
 
@@ -1048,20 +1076,17 @@ export function register(app, ctx) {
         let libraryFolderId = null;
         if (importToLibrary && dateFolderId) {
           try {
-            libraryFolderId = ensureFolderPath(
-              dateFolderId,
-              sub ? `${sub}/${folderName}` : folderName
-            );
-            const mainSku =
-              cleanTag(g.mainSku) || (String(g.code || '').match(/^(\d{4,6})/)?.[1] || '');
-            const tags = [
-              ...new Set(
-                [cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean)
-              ),
-            ];
+            const target = barcodeLibraryTarget(dateFolderId, {
+              sub,
+              folderName,
+              productName: g.productName,
+              code: g.code,
+              mainSku: g.mainSku,
+            });
+            libraryFolderId = target.libraryFolderId;
             // 并发 4：建文件夹时顺手入库，几百张一串行同样会慢到像卡死
             await mapLimit(destFiles, 4, async (dest) => {
-              const r = await importImageToFolder(dest, libraryFolderId, tags, generation);
+              const r = await importImageToFolder(dest, libraryFolderId, target.tags, generation);
               if (r.ok) {
                 if (r.duplicate) importSkipped++;
                 else imported++;
@@ -1217,16 +1242,11 @@ export function register(app, ctx) {
             }
             const side = Math.min(width, height);
             if (width === side && height === side) continue;
-            // 居中 1:1 是规则框：吸附到 16px 网格（最多挪 15px），
-            // 这样几千张图的批量裁剪每张都是无损裁剪，而不是重编码。
-            // 只对 JPEG 有意义：PNG/WebP 没有 DCT 网格，吸附只是白丢几像素。
+            // 居中 1:1 = edit.js 的 centerRect（同一套居中算法，别再各写一遍），
+            // 再吸附到 16px 网格（最多挪 15px），这样几千张图的批量裁剪每张都是无损裁剪，
+            // 而不是重编码。只对 JPEG 有意义：PNG/WebP 没有 DCT 网格，吸附只是白丢几像素。
             const c = snapRectToMcu(
-              {
-                left: Math.floor((width - side) / 2),
-                top: Math.floor((height - side) / 2),
-                width: side,
-                height: side,
-              },
+              centerRect(width, height, 1, 1),
               width,
               height,
               formatOfExt(path.extname(abs).toLowerCase())
@@ -1715,13 +1735,22 @@ export function register(app, ctx) {
           continue;
         }
         const folderName = path.basename(folder);
-        // 已选文件夹可能多级嵌套：分类/日期/编码 逐级落位，别把中间层拍平
-        job.libraryFolderId = ensureFolderPath(
-          dateFolderId,
-          [safeCodeName(g.subfolder) ? String(g.subfolder) : '', folderName].filter(Boolean).join('/')
-        );
-        const mainSku = cleanTag(g.mainSku) || (String(g.code || '').match(/^(\d{4,6})/)?.[1] || '');
-        job.tags = [...new Set([cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean))];
+        // 已选文件夹可能多级嵌套：分类/日期/编码 逐级落位，别把中间层拍平。
+        // 分类段与建夹路径同一套清洗规则（apply 里也是逐段 safeCodeName）。
+        const sub = String(g.subfolder || '')
+          .split(/[\\/]+/)
+          .map(safeCodeName)
+          .filter(Boolean)
+          .join('/');
+        const target = barcodeLibraryTarget(dateFolderId, {
+          sub,
+          folderName,
+          productName: g.productName,
+          code: g.code,
+          mainSku: g.mainSku,
+        });
+        job.libraryFolderId = target.libraryFolderId;
+        job.tags = target.tags;
       }
 
       // 第二步：真正入库。单张要做一次整图解码 + 缩略图编码，串行跑几千张要十几分钟；

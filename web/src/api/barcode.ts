@@ -162,6 +162,19 @@ export const barcodeAPI = {
       body: JSON.stringify({ scanId }),
     }),
 
+  /**
+   * 续取扫描结果：大目录扫一次要十几分钟，HTTP 必然先超时。
+   * 服务端把结果按 scanId 留着，超时后用这个接口取回来，不用再扫一遍。
+   */
+  barcodeScanResult: (scanId: string) =>
+    request<{
+      done: boolean;
+      running?: boolean;
+      cancelled?: boolean;
+      error?: string;
+      result?: BarcodeScanResult | null;
+    }>(`/api/barcode/scan/result?scanId=${encodeURIComponent(scanId)}`, { timeoutMs: 15000 }),
+
   barcodeApply: (payload: {
     dir: string;
     root: string;

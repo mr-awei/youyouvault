@@ -24,6 +24,14 @@ const { MultiFormatReader, RGBLuminanceSource, BinaryBitmap, HybridBinarizer, De
 
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif']);
 
+/** 跳过这些子目录：系统垃圾夹和挂载缓存里的同名目录都不是素材 */
+const SKIP_SUBDIR_RE = /^(node_modules|@eadir|system volume information|\$recycle\.bin)$/i;
+/**
+ * 编码夹（45661-Y01Y0001-QD08）：哪怕图都放在机位子目录里也算同一个产品。
+ * 后半段必须带字母 —— 否则 2026-10-28 这种日期夹会被误认成编码，整批产品夹都被它挡住。
+ */
+export const CODE_DIR_RE = /^\d{4,6}(?:-[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*)+$/;
+
 /** 面单上常见一维码：Code128 为主，其余一并交给 zxing 尝试 */
 const DECODE_HINTS = new Map();
 DECODE_HINTS.set(DecodeHintType.TRY_HARDER, true);
@@ -240,8 +248,15 @@ export function safeCodeName(code) {
     .replace(/[.\s]+$/g, '');
 }
 
-/** 递归列图：只认位图后缀，跳过隐藏目录与 node_modules；按相对路径自然排序 */
-export async function collectImages(dir) {
+/**
+ * 递归列图（条码流程唯一实现）：返回按相对路径自然排序的 [{abs, rel}]。
+ * 素材常按机位/批次分子目录，只读一层会把子目录里的图当成不存在。
+ * @param {string} dir
+ * @param {{skipNestedCodeDirs?: boolean}} [opts]
+ *   skipNestedCodeDirs：把「编码样子」的子目录当成别人的产品跳过去
+ *   （收集夹里套着多个编码时用，否则两个编码的图会被混成一组）
+ */
+export async function listImagesDeep(dir, { skipNestedCodeDirs = false } = {}) {
   const out = [];
   async function walk(absDir, relDir) {
     let entries;
@@ -256,7 +271,8 @@ export async function collectImages(dir) {
       const abs = path.join(absDir, name);
       const rel = relDir ? `${relDir}/${name}` : name;
       if (e.isDirectory()) {
-        if (name === 'node_modules') continue;
+        if (SKIP_SUBDIR_RE.test(name)) continue;
+        if (skipNestedCodeDirs && CODE_DIR_RE.test(name)) continue;
         await walk(abs, rel);
       } else if (e.isFile() && IMAGE_EXTS.has(path.extname(name).toLowerCase())) {
         out.push({ abs, rel });
@@ -266,6 +282,11 @@ export async function collectImages(dir) {
   await walk(dir, '');
   out.sort((a, b) => naturalCompare(a.rel, b.rel));
   return out;
+}
+
+/** 递归列图：只认位图后缀，跳过隐藏目录与系统垃圾目录；按相对路径自然排序 */
+export function collectImages(dir) {
+  return listImagesDeep(dir);
 }
 
 /**

@@ -4164,6 +4164,8 @@
   "k5b72d6b4": "Shoot date",
   "k06155bfc": "Scanning",
   "k9dca789e": "Choose a source folder first",
+  "kd6a2f1f0": "Large folder — the scan keeps running in the background and results load automatically",
+  "kd7b3e9a1": "Scan result expired (the service may have restarted). Please scan again.",
   "k9b498a6d": "Choose an output root first",
   "kfda2afc6": "{{p0}} photos · {{p1}} code groups · {{p2}} ungrouped",
   "k48ccc6a5": "Barcode photo",

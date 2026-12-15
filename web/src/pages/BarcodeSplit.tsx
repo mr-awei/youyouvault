@@ -1134,7 +1134,24 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
   };
 
-  const runScan = async () => {
+  /**
+ * 请求超时后按 scanId 轮询续取扫描结果。
+ * 服务端把结果留在内存里（1 小时 / 最近 6 次），所以这一次扫描不会白做：
+ * 用户只点了一次，超时只是换了条通道把结果拿回来。
+ */
+const waitScanResult = async (scanId: string) => {
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const r = await api.barcodeScanResult(scanId);
+    if (r.cancelled) throw new Error('扫描已取消');
+    if (r.error) throw new Error(r.error);
+    if (r.done && r.result) return r.result;
+    // 结果没留住且服务端也没有在跑（服务重启 / 结果过期）：别无限轮询，提示重扫
+    if (!r.running) throw new Error(i18n.t('kd7b3e9a1'));
+  }
+};
+
+const runScan = async () => {
     if (!srcDir.trim()) {
       onToast(i18n.t('k9dca789e'), 'error');
       return;
@@ -1168,7 +1185,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setManualFolders([]);
     setManualNames({});
     try {
-      const result = await api.barcodeScan(srcDir.trim(), '', scanId);
+      let result: Awaited<ReturnType<typeof api.barcodeScan>>;
+      try {
+        result = await api.barcodeScan(srcDir.trim(), '', scanId);
+      } catch (err) {
+        // 大目录扫一次要十几分钟，HTTP 会先超时；服务端仍在扫，结果按 scanId 留着。
+        // 这里改成轮询把结果取回来 —— 用户不需要"过一会儿再点一次"。
+        if ((err as Error)?.name !== 'TimeoutError') throw err;
+        onToast(i18n.t('kd6a2f1f0'), 'info');
+        result = await waitScanResult(scanId);
+      }
       setScan(result);
       setEdits(
         result.groups.map((g) => ({

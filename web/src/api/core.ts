@@ -362,7 +362,12 @@ export async function request<T>(path: string, init?: RequestOptions): Promise<T
         await sleep(250 * 2 ** attempt);
         continue;
       }
-      if (timedOut.v) throw new Error(i18n.t('ke88692c1', { p0: Math.round(timeoutMs / 1000), p1: path }));
+      if (timedOut.v) {
+        const e = new Error(i18n.t('ke88692c1', { p0: Math.round(timeoutMs / 1000), p1: path }));
+        // 单独标记：调用方要知道「只是等太久」，可以换成轮询续取（例如全量条码扫描）
+        e.name = 'TimeoutError';
+        throw e;
+      }
       if (err instanceof SyntaxError) throw new Error(i18n.t('k56447f78'));
       throw networkError(err, path);
     } finally {

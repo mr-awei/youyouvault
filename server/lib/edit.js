@@ -736,8 +736,15 @@ export function applyAdjust(pipeline, p) {
    历史：这里曾有一个 encode()（q95 + mozjpeg、无元数据），调色/擦除写回都用它，
    结果 8MB → 700KB、DPI 350 → 96；现在成品路径全量改调 encodeBest。 */
 
-/** 居中最大可用框（按目标宽高比），用于预设比例与批量裁切 */
-function centerRect(W, H, ratioW, ratioH) {
+/**
+ * 居中最大可用框（按目标宽高比）。全库唯一实现：图库预设比例、批量裁切、
+ * 条码流程的「居中裁成 1:1」都用它，别再各写一遍 Math.floor((W - side) / 2)。
+ * @param {number} W 摆正后的宽
+ * @param {number} H 摆正后的高
+ * @param {number} ratioW
+ * @param {number} ratioH
+ */
+export function centerRect(W, H, ratioW, ratioH) {
   const target = ratioW / ratioH;
   let width = W;
   let height = Math.round(W / target);
