@@ -1,11 +1,12 @@
 /**
  * 工作日报「复制表格」用的 HTML / TSV 构造。
  *
- * 列结构必须与后端 server/lib/work-report.js 生成的 xlsx 完全一致（13 列，与人工模板逐列对齐）：
+ * 列结构必须与后端 server/lib/work-report.js 生成的 xlsx 完全一致（12 列）：
  *   A 日期 | B 今日完成工作 | C 运营 | D SKU | E 品名 | F 平台 | G 类别 |
- *   H 拍摄时长 | I 包装/安装/拆卸 | J 总工作时长 | K 进度 | L 文件夹截图 | M 主管/组长/带教（空）
+ *   H 拍摄时长 | I 包装/安装/拆卸 | J 总工作时长 | K 进度 | L 文件夹截图
  *
  * C 列「运营」写 OMS 设计单发起人；查不到时仍保留空单元格，不能删列，否则 SKU 左移。
+ * M 列是表外空白列，不生成单元格，避免复制表格时给 M 带上边框。
  * 抽成纯函数 + 单测，避免前端和 xlsx 各改各的。
  */
 
@@ -19,8 +20,8 @@ export interface WorkReportTableRow {
 
 import { REPORT_ROW_HEIGHT_PX } from '../../../shared/work-report-layout.mjs';
 
-/** xlsx 也是 13 列（A..M），两边一起改 */
-export const WORK_REPORT_COLUMNS = 13;
+/** xlsx 也是 12 列（A..L），两边一起改 */
+export const WORK_REPORT_COLUMNS = 12;
 
 export { REPORT_ROW_HEIGHT_PX };
 
@@ -69,9 +70,8 @@ export function buildWorkReportTable(
     i === 0 ? '待填' : '',
     i === 0 ? '100%' : '',
     i === 0 ? '文件夹截图' : '',
-    '', // M 主管/组长/带教：空列
   ]);
-  aoa.push(['', '', '', '图片上传', '', '', '其它', '', '', '', '', '', '']);
+  aoa.push(['', '', '', '图片上传', '', '', '其它', '', '', '', '', '']);
 
   const folderImageSrc = String(options.folderImage?.src || '');
   const imageWidth = Number(options.folderImage?.width) || 0;
@@ -108,12 +108,11 @@ export function buildWorkReportTable(
       cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">100%</td>`;
       cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">${folderCellHtml}</td>`;
     }
-    cells += `<td style="${CELL_STYLE}"></td>`; // M 主管/组长/带教
     rowsHtml.push(`<tr>${cells}</tr>`);
   });
-  // 图片上传行：A/B 与右侧五列已被上面的 rowspan 占住，只补 运营/SKU/品名/平台/类别/主管 六列
+  // 图片上传行：A/B 与 H–L 已被上面的 rowspan 占住，只补 C–G 五列。
   rowsHtml.push(
-    `<tr><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}">图片上传</td><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}">其它</td><td style="${CELL_STYLE}"></td></tr>`
+    `<tr><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}">图片上传</td><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}"></td><td style="${CELL_STYLE}">其它</td></tr>`
   );
 
   const colgroup = `<colgroup>${Array.from({ length: WORK_REPORT_COLUMNS }, (_, i) => {

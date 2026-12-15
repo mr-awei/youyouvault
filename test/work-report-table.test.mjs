@@ -14,10 +14,10 @@ const rows = [
   { sku: 'SKU-B', name: '产品 B', platform: '非eBay', category: '产品/视频拍摄' },
 ];
 
-test('复制表格：每行都是 13 列，C 运营列为空、SKU 在 D 列', () => {
+test('复制表格：每行都是 12 列，C 运营列为空、SKU 在 D 列', () => {
   const { aoa, totalRows } = buildWorkReportTable('2026-11-27', rows);
 
-  assert.equal(WORK_REPORT_COLUMNS, 13);
+  assert.equal(WORK_REPORT_COLUMNS, 12);
   assert.equal(aoa.length, totalRows, 'SKU 行 + 图片上传行（复制表格不带末尾空行）');
   for (const [i, line] of aoa.entries()) {
     assert.equal(line.length, WORK_REPORT_COLUMNS, `第 ${i + 1} 行不是 ${WORK_REPORT_COLUMNS} 列`);
@@ -33,7 +33,7 @@ test('复制表格：每行都是 13 列，C 运营列为空、SKU 在 D 列', (
   ]);
   assert.equal(aoa[0][10], '100%');
   assert.equal(aoa[0][11], '文件夹截图');
-  assert.equal(aoa[0][12], '');
+  assert.equal(aoa[0][12], undefined);
   assert.equal(aoa[1][2], '');
   assert.equal(aoa[1][3], 'SKU-B');
 });
@@ -49,7 +49,7 @@ test('复制表格：运营列写入发起人且 SKU 仍在 D 列', () => {
   assert.match(html, /<td[^>]*>岳园月<\/td>/);
 });
 
-test('复制表格：图片上传行写在 SKU 列、类别是「其它」，C/M 为空', () => {
+test('复制表格：图片上传行写在 SKU 列、类别是「其它」，C 为空且不生成 M', () => {
   const { aoa } = buildWorkReportTable('2026-11-27', rows);
   const upload = aoa[aoa.length - 1];
 
@@ -57,7 +57,7 @@ test('复制表格：图片上传行写在 SKU 列、类别是「其它」，C/M
   assert.equal(upload[2], '');
   assert.equal(upload[3], '图片上传');
   assert.equal(upload[6], '其它');
-  assert.equal(upload[12], '');
+  assert.equal(upload[12], undefined);
   assert.deepEqual(upload.filter(Boolean), ['图片上传', '其它']);
 });
 
@@ -74,12 +74,12 @@ test('复制表格：HTML 的列数与通栏行数对得上（SKU 不会挤到 C
   assert.equal(trs.length, rows.length + 1);
 
   const countTds = (tr) => (tr.match(/<td[\s>]/g) || []).length;
-  // 第一行：2 个通栏 + 运营/4 个普通单元格/主管 + 5 个通栏 = 13
-  assert.equal(countTds(trs[0]), 13);
-  // 中间行：运营 + SKU/品名/平台/类别 + 主管 = 6（其余被 rowspan 占住）
-  assert.equal(countTds(trs[1]), 6);
-  // 图片上传行：运营/SKU/品名/平台/类别/主管
-  assert.equal(countTds(trs[trs.length - 1]), 6);
+  // 第一行：2 个通栏 + C–G 五列 + H–L 五个通栏 = 12
+  assert.equal(countTds(trs[0]), 12);
+  // 中间行：C–G 五列（其余被 rowspan 占住）
+  assert.equal(countTds(trs[1]), 5);
+  // 图片上传行：C–G 五列
+  assert.equal(countTds(trs[trs.length - 1]), 5);
   assert.match(trs[trs.length - 1], /<td[^>]*>图片上传<\/td>/);
 });
 
@@ -97,7 +97,7 @@ test('复制表格：传入文件夹截图时，L 通栏单元格直接内嵌图
 test('复制表格：没有 SKU 时只产生图片上传行，不抛错', () => {
   const { aoa, html } = buildWorkReportTable('2026-11-27', []);
   assert.equal(aoa.length, 1);
-  assert.equal(aoa[0].length, 13);
+  assert.equal(aoa[0].length, 12);
   assert.equal(aoa[0][3], '图片上传');
   assert.equal(aoa[0][6], '其它');
   assert.match(html, /图片上传/);

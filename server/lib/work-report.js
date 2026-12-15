@@ -6,13 +6,14 @@
  * - 不输出表头：第一行就是数据，所有单元格水平 + 垂直居中
  * - 日期、今日完成工作、右侧五列（拍摄时长 / 包装安装拆卸 / 总工作时长 / 进度 / 工作成果）
  *   全部纵向合并到最后一行（含「图片上传」行）
- * - 运营列（C）按 SKU 设计单发起人写入，查不到时留空；末尾主管列（M）留空，均不参与合并
+ * - 运营列（C）按 SKU 设计单发起人写入，查不到时留空，不参与合并
+ * - 报表只生成 A–L；M 是表外空白列，不写单元格、列宽或边框
  * - 图片上传写在 SKU 列，类别为「其它」
  * - 末尾保留一行空行；所有数据行行高 15
  *
- * 列顺序（共 13 列，与人工模板逐列对齐）：
+ * 列顺序（共 12 列）：
  *   A 日期 | B 今日完成工作 | C 运营 | D SKU | E 品名 | F 平台 | G 类别 |
- *   H 拍摄时长 | I 包装/安装/拆卸 | J 总工作时长 | K 进度 | L 文件夹截图 | M 主管/组长/带教（空）
+ *   H 拍摄时长 | I 包装/安装/拆卸 | J 总工作时长 | K 进度 | L 文件夹截图
  *
  * 注意：这里用 xlsx-js-style 而不是 xlsx，因为社区版 xlsx 写文件会丢掉样式；
  * 模板里的居中与合并都依赖样式信息。
@@ -21,7 +22,7 @@ import XLSX from 'xlsx-js-style';
 import JSZip from 'jszip';
 import { folderShotLayout, REPORT_ROW_HEIGHT_PX } from '../../shared/work-report-layout.mjs';
 
-const COLS = 13;
+const COLS = 12;
 /** 全表统一居中（与用户确认的版式一致）：水平 + 垂直都居中；不额外画黑色边框。 */
 const CENTER = { alignment: { horizontal: 'center', vertical: 'center' } };
 
@@ -54,12 +55,11 @@ export function buildWorkReport(input) {
       i === 0 ? '待填' : '',
       i === 0 ? '100%' : '',
       i === 0 ? '文件夹截图' : '',
-      '', // M 主管/组长/带教：留空给上级填
     ]);
   });
 
   // 「图片上传」行：文字写在 SKU 列，类别「其它」；其余留空
-  aoa.push(['', '', '', '图片上传', '', '', '其它', '', '', '', '', '', '']);
+  aoa.push(['', '', '', '图片上传', '', '', '其它', '', '', '', '', '']);
   // 模板末尾还有一行空行
   aoa.push(new Array(COLS).fill(''));
 
@@ -104,7 +104,6 @@ export function buildWorkReport(input) {
     { wch: 10 }, // K 进度
     // 有截图时按截图比例、留白和合并区高度给宽；width 直接写 OOXML 字符宽度，避免表格库按 6px 误换算。
     folderWidthChars ? { width: Math.round(folderWidthChars * 100) / 100 } : { wch: 20 }, // L 文件夹截图
-    { wch: 16 }, // M 主管/组长/带教（空）
   ];
   ws['!rows'] = Array.from({ length: aoa.length }, () => ({ hpt: 15 }));
 

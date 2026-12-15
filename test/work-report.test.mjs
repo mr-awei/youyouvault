@@ -31,8 +31,8 @@ test('工作日报：没有表头，第一行就是产品数据', () => {
   assert.equal(rows[0][9], '待填');
   assert.equal(rows[0][10], '100%');
   assert.equal(rows[0][11], '文件夹截图');
-  assert.equal(rows[0][12], '', 'M 主管/组长/带教留空');
-  assert.equal(rows[0].length, 13);
+  assert.equal(rows[0][12], undefined, 'M 列不生成单元格');
+  assert.equal(rows[0].length, 12);
   // 第二行只保留 SKU / 品名 / 平台 / 类别；进度等通栏列不再重复
   assert.equal(rows[1][0], '');
   assert.equal(rows[1][1], '');
@@ -51,12 +51,12 @@ test('工作日报：图片上传行写在 SKU 列，末尾保留空行', () => 
 
   assert.equal(rows.length, 3); // 1 产品 + 图片上传 + 空行
   const upload = rows[1];
-  assert.equal(upload.length, 13);
+  assert.equal(upload.length, 12);
   assert.equal(upload[2], '', 'C 运营列保持为空');
   assert.equal(upload[3], '图片上传');
   assert.equal(upload[6], '其它');
   assert.equal(upload[10], ''); // 100% 在 K1，合并后不再重复
-  assert.deepEqual(rows[2], ['', '', '', '', '', '', '', '', '', '', '', '', '']);
+  assert.deepEqual(rows[2], ['', '', '', '', '', '', '', '', '', '', '', '']);
 });
 
 test('工作日报：日期/产品拍摄/右侧五列全部通到图片上传行', () => {
@@ -75,11 +75,12 @@ test('工作日报：日期/产品拍摄/右侧五列全部通到图片上传行
     { s: { r: 0, c: 10 }, e: { r: 11, c: 10 } }, // K1:K12 百分比
     { s: { r: 0, c: 11 }, e: { r: 11, c: 11 } }, // L1:L12 文件夹截图
   ]);
-  // C 运营 + M 主管列不参与合并
-  assert.ok(!ws['!merges'].some((m) => [2, 12].includes(m.s.c)));
+  // C 运营列不参与合并；M 是表外列，不生成列定义。
+  assert.ok(!ws['!merges'].some((m) => m.s.c === 2));
   assert.equal((ws['!rows'] || []).length, 13);
   assert.ok((ws['!rows'] || []).every((r) => r && r.hpt === 15));
-  assert.equal((ws['!cols'] || []).length, 13);
+  assert.equal((ws['!cols'] || []).length, 12);
+  assert.equal(ws.M1, undefined, 'M 列不写样式单元格');
 });
 
 test('工作日报：单条 SKU 时合并区只到「图片上传」行', () => {
