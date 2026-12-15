@@ -25,7 +25,6 @@ import { useLicense } from '../app/LicenseGate';
 import { buildWorkReportTable } from '../lib/work-report-table';
 import { folderShotLayout } from '../../../shared/work-report-layout.mjs';
 import { isOmsAuthError } from '../../../shared/oms-auth.mjs';
-import { setBarcodeFlowLocked } from '../../../shared/barcode-flow-lock.mjs';
 import { splitGroupsAtBarcodes, type BarcodeHit } from '../lib/barcode-group-split';
 import { confirmDialog, promptDialog } from '../components/Dialogs';
 import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
@@ -411,8 +410,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const [onlyChangedUpload, setOnlyChangedUpload] = useState(true);
 
   /**
-   * 流程一旦开始，扫描分组、构图、编号、入库、上传等状态都只在内存里。
-   * 同时锁住院内导航和关窗/刷新；唯一例外是用户在本页右上角输入确认词后的重置 reload。
+   * 院内切页由 AppPages 隐藏保活，不拦跳转；这里只防关窗/刷新误丢内存进度。
+   * 用户在本页右上角输入确认词主动重置时，通过 allowExitRef 放行 reload。
    */
   const allowExitRef = useRef(false);
   const flowStarted =
@@ -424,18 +423,6 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     !!imported ||
     edits.length > 0 ||
     manualFolders.length > 0;
-
-  useEffect(() => {
-    setBarcodeFlowLocked(flowStarted);
-  }, [flowStarted]);
-
-  useEffect(() => {
-    if (!flowStarted) return;
-    const onBlocked = () =>
-      onToast('流程进行中：只能点本页右上角「重置」并输入确认词退出，或重启软件', 'error');
-    window.addEventListener('tuku:barcode-flow-blocked', onBlocked);
-    return () => window.removeEventListener('tuku:barcode-flow-blocked', onBlocked);
-  }, [flowStarted, onToast]);
 
   useBeforeUnloadGuard(() => flowStarted && !allowExitRef.current);
   /** 输出根目录落在哪个库内部（决定「已在库内就别重复入库」以及入库落位层级） */
@@ -747,7 +734,6 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       return;
     }
     allowExitRef.current = true;
-    setBarcodeFlowLocked(false);
     window.location.reload();
   };
 

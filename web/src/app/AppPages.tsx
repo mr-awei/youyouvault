@@ -124,7 +124,8 @@ export default function AppPages(props: Props) {
   if (view === 'barcode') barcodeVisited.current = true;
 
   return (
-    // 页面级错误边界：单个页面渲染崩了只影响内容区，不会整窗白屏
+    <>
+    {/* 页面级错误边界：单个页面渲染崩了只影响内容区，不会整窗白屏 */}
     <ErrorBoundary resetKey={view}>
       <Suspense fallback={<div style={{ padding: 40, color: 'var(--muted)' }}>{i18n.t('k37dc7bfc')}</div>}>
         {view === 'dashboard' && (
@@ -254,25 +255,6 @@ export default function AppPages(props: Props) {
 
         {view === 'smart' && <Smart onToast={showToast} onOpenItem={openItem} onTagsChanged={reloadTags} />}
 
-        {barcodeVisited.current && (
-          <div style={{ display: view === 'barcode' ? undefined : 'none' }}>
-            <ProGate
-              feature="barcode"
-              label="条码分文件夹"
-              onOpenSettings={() => setView('settings')}
-            >
-              <BarcodeSplit
-                onToast={showToast}
-                folderId={folderId}
-                activeFolder={activeFolder}
-                activeLibName={activeLibName}
-                onLibraryChanged={onLibraryChanged}
-              />
-            </ProGate>
-          </div>
-        )}
-
-
         {view === 'enhance' && (
           <ProGate feature="batch" label="批量增强" onOpenSettings={() => setView('settings')}>
             <EnhancePage onToast={showToast} onLibraryChanged={onLibraryChanged} />
@@ -299,5 +281,33 @@ export default function AppPages(props: Props) {
         )}
       </Suspense>
     </ErrorBoundary>
+
+    {/*
+      条码流程可能连续操作一小时：切去图库/设置时只能 display:none，不能卸载。
+      它必须使用独立 ErrorBoundary/Suspense：其它页面懒加载或渲染报错时，
+      外层边界的 fallback 不会把已保活的条码树一起卸载。
+    */}
+    {barcodeVisited.current && (
+      <div style={{ display: view === 'barcode' ? undefined : 'none' }} aria-hidden={view !== 'barcode'}>
+        <ErrorBoundary resetKey="barcode-keep-alive">
+          <Suspense fallback={<div style={{ padding: 40, color: 'var(--muted)' }}>{i18n.t('k37dc7bfc')}</div>}>
+            <ProGate
+              feature="barcode"
+              label="条码分文件夹"
+              onOpenSettings={() => setView('settings')}
+            >
+              <BarcodeSplit
+                onToast={showToast}
+                folderId={folderId}
+                activeFolder={activeFolder}
+                activeLibName={activeLibName}
+                onLibraryChanged={onLibraryChanged}
+              />
+            </ProGate>
+          </Suspense>
+        </ErrorBoundary>
+      </div>
+    )}
+    </>
   );
 }
