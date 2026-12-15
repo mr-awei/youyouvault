@@ -13,7 +13,7 @@ import { omsClient } from '../lib/oms.js';
 import {
   buildWorkReport,
   embedFolderShot,
-  folderShotBox,
+  folderShotLayout,
 } from '../lib/work-report.js';
 import { collectImages } from '../lib/barcode-split.js';
 
@@ -325,16 +325,12 @@ export function register(app, ctx) {
         }
       }
 
-      const box = shot ? folderShotBox(shot.width, shot.height, rows.length) : null;
-      let buf = buildWorkReport({ date, rows, folderWidthPx: box?.boxWidth });
+      const layout = shot ? folderShotLayout(shot.width, shot.height, rows.length) : null;
+      let buf = buildWorkReport({ date, rows, folderWidthChars: layout?.excelWidthChars });
 
-      if (shot && box) {
+      if (shot && layout) {
         try {
-          buf = await embedFolderShot(buf, shot.buffer, {
-            boxWidth: box.boxWidth,
-            boxHeight: box.boxHeight,
-            endRow: box.endRow,
-          });
+          buf = await embedFolderShot(buf, shot.buffer, layout);
         } catch {
           // 图片注入失败不挡 Excel 下载，L 列保留“文件夹截图”占位。
         }
@@ -360,9 +356,9 @@ export function register(app, ctx) {
       let buffer = shot.buffer;
       const cellRows = Number(req.query.cellRows);
       if (Number.isFinite(cellRows) && cellRows >= 0) {
-        const box = folderShotBox(shot.width, shot.height, cellRows);
+        const layout = folderShotLayout(shot.width, shot.height, cellRows);
         buffer = await sharp(buffer)
-          .resize(box.boxWidth, box.boxHeight, { fit: 'fill' })
+          .resize(layout.imageWidth, layout.imageHeight, { fit: 'fill' })
           .png()
           .toBuffer();
       }

@@ -86,9 +86,10 @@ test('复制表格：HTML 的列数与通栏行数对得上（SKU 不会挤到 C
 test('复制表格：传入文件夹截图时，L 通栏单元格直接内嵌图片', () => {
   const dataUrl = 'data:image/png;base64,AAAA';
   const { html } = buildWorkReportTable('2026-12-15', rows, {
-    folderImage: { src: dataUrl, width: 360, height: 240 },
+    folderImage: { src: dataUrl, width: 360, height: 240, columnWidth: 376 },
   });
 
+  assert.match(html, /<colgroup>[\s\S]*width:376px[\s\S]*<\/colgroup>/);
   assert.match(html, /<img[^>]*src="data:image\/png;base64,AAAA"[^>]*width="360"[^>]*height="240"/);
   assert.doesNotMatch(html, /<td[^>]*>文件夹截图<\/td>/);
 });

@@ -17,11 +17,12 @@ export interface WorkReportTableRow {
   operator?: string;
 }
 
+import { REPORT_ROW_HEIGHT_PX } from '../../../shared/work-report-layout.mjs';
+
 /** xlsx 也是 13 列（A..M），两边一起改 */
 export const WORK_REPORT_COLUMNS = 13;
 
-/** 与后端工作日报行高一致：15pt ≈ 20px */
-export const REPORT_ROW_HEIGHT_PX = 20;
+export { REPORT_ROW_HEIGHT_PX };
 
 const CELL_STYLE = 'text-align:center;vertical-align:middle;';
 
@@ -38,6 +39,8 @@ export interface WorkReportTableImage {
   src: string;
   width?: number;
   height?: number;
+  /** L 列宽度；通常比图片宽，包含单元格留白 */
+  columnWidth?: number;
 }
 
 /**
@@ -73,6 +76,7 @@ export function buildWorkReportTable(
   const folderImageSrc = String(options.folderImage?.src || '');
   const imageWidth = Number(options.folderImage?.width) || 0;
   const imageHeight = Number(options.folderImage?.height) || 0;
+  const columnWidth = Number(options.folderImage?.columnWidth) || imageWidth;
   const sizeStyle =
     imageWidth && imageHeight
       ? `width:${imageWidth}px;height:${imageHeight}px;object-fit:fill;`
@@ -113,7 +117,7 @@ export function buildWorkReportTable(
   );
 
   const colgroup = `<colgroup>${Array.from({ length: WORK_REPORT_COLUMNS }, (_, i) => {
-    const style = i === 11 && imageWidth ? ` style="width:${imageWidth}px"` : '';
+    const style = i === 11 && columnWidth ? ` style="width:${columnWidth}px"` : '';
     return `<col${style}>`;
   }).join('')}</colgroup>`;
 

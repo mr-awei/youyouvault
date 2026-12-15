@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
 import XLSX from 'xlsx-js-style';
-import { buildWorkReport, embedFolderShot, folderShotBox } from '../server/lib/work-report.js';
+import { buildWorkReport, embedFolderShot, folderShotLayout } from '../server/lib/work-report.js';
 
 /** @param {Buffer} buf */
 function readSheet(buf) {
@@ -123,32 +123,41 @@ test('工作日报：运营列写入 OMS 发起人，缺省仍为空且不影响
   assert.equal(rows[1][3], '46530-W02B0001-X002R9RL6V');
 });
 
-test('工作日报：截图尺寸按 SKU 行加图片上传行的合并区高度反推', () => {
-  assert.deepEqual(folderShotBox(900, 830, 22), {
-    boxWidth: 499,
-    boxHeight: 460,
+test('工作日报：截图按合并区留白居中，并换算 L 列字符宽度', () => {
+  assert.deepEqual(folderShotLayout(900, 830, 22), {
     endRow: 23,
+    mergeHeight: 460,
+    colWidth: 497,
+    excelWidthChars: 497 / 7.33,
+    imageWidth: 481,
+    imageHeight: 444,
+    x: 8,
+    y: 8,
   });
 });
 
-test('工作日报：文件夹截图按 L 合并区双锚点注入，不重新编码 PNG', async () => {
-  const buf = buildWorkReport({ date: '2026-12-15', rows: [{ sku: 'SKU-A' }], folderWidthPx: 310 });
+test('工作日报：文件夹截图在 L 边框内锚定，不重新编码 PNG', async () => {
+  const buf = buildWorkReport({ date: '2026-12-15', rows: [{ sku: 'SKU-A' }], folderWidthChars: 40 });
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=',
     'base64'
   );
-  const out = await embedFolderShot(buf, png, { boxWidth: 310, boxHeight: 40, endRow: 2 });
+  const layout = { x: 8, y: 8, imageWidth: 300, imageHeight: 24 };
+  const out = await embedFolderShot(buf, png, layout);
   const zip = await JSZip.loadAsync(out);
 
   assert.ok(Buffer.from(await zip.file('xl/media/folder-shot.png').async('uint8array')).equals(png));
   assert.ok(zip.file('xl/drawings/drawingFolderShot.xml'));
   const sheetXml = await zip.file('xl/worksheets/sheet1.xml').async('string');
   assert.match(sheetXml, /<drawing r:id="rIdFolderShotDrawing"\/>/);
+  assert.match(sheetXml, /<col min="12" max="12"[^>]*width="40"/);
+  assert.match(sheetXml, /<col min="12" max="12"[^>]*customWidth="1"/);
   const drawingXml = await zip.file('xl/drawings/drawingFolderShot.xml').async('string');
-  assert.match(drawingXml, /<xdr:twoCellAnchor editAs="twoCell">/);
+  assert.match(drawingXml, /<xdr:oneCellAnchor>/);
   assert.match(drawingXml, /<xdr:col>11<\/xdr:col>/);
-  assert.match(drawingXml, /<xdr:col>12<\/xdr:col>/);
-  assert.match(drawingXml, /<xdr:row>2<\/xdr:row>/);
+  assert.match(drawingXml, /<xdr:colOff>76200<\/xdr:colOff>/);
+  assert.match(drawingXml, /<xdr:rowOff>76200<\/xdr:rowOff>/);
+  assert.match(drawingXml, /<xdr:ext cx="2857500" cy="228600"\/>/);
   assert.match(drawingXml, /r:embed="rIdFolderShotImage"/);
 
   const wb = XLSX.read(out, { type: 'buffer' });
@@ -162,6 +171,7 @@ test('工作日报：所有单元格水平垂直居中', async () => {
   const stylesXml = await zip.file('xl/styles.xml').async('string');
 
   assert.match(stylesXml, /<alignment horizontal="center" vertical="center"\/>/);
+  assert.match(stylesXml, /<left style="thin"><color rgb="FF000000"\/><\/left>/);
   const a1Style = sheetXml.match(/<c r="A1" s="(\d+)"/)?.[1];
   const c1Style = sheetXml.match(/<c r="C1" s="(\d+)"/)?.[1];
   const l3Style = sheetXml.match(/<c r="L3" s="(\d+)"/)?.[1];

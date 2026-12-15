@@ -22,7 +22,8 @@ import {
 import { IconArrowUpRight, IconBarcode, IconCopy, IconFolder, IconRefresh } from '../components/Icons';
 import { getApiToken } from '../api/core';
 import { useLicense } from '../app/LicenseGate';
-import { buildWorkReportTable, REPORT_ROW_HEIGHT_PX } from '../lib/work-report-table';
+import { buildWorkReportTable } from '../lib/work-report-table';
+import { folderShotLayout } from '../../../shared/work-report-layout.mjs';
 import { splitGroupsAtBarcodes, type BarcodeHit } from '../lib/barcode-group-split';
 import { confirmDialog, promptDialog } from '../components/Dialogs';
 import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
@@ -3008,7 +3009,9 @@ const runScan = async () => {
     }));
 
     // 复制到 Excel 时把文件夹清单图直接放进 L 列 HTML；TSV 纯文本通道无法带图，仍保留表格数据。
-    let folderImage: { src: string; width?: number; height?: number } | undefined;
+    let folderImage:
+      | { src: string; width?: number; height?: number; columnWidth?: number }
+      | undefined;
     const shotDir = manualDir || outputDateDir;
     if (shotDir) {
       try {
@@ -3027,16 +3030,18 @@ const runScan = async () => {
           });
           let width: number | undefined;
           let height: number | undefined;
+          let columnWidth: number | undefined;
           try {
             const bitmap = await createImageBitmap(blob);
-            // L 合并区高度 = SKU 行 + “图片上传”行；按截图原始比例反推宽度。
-            height = (reportRows.length + 1) * REPORT_ROW_HEIGHT_PX;
-            width = Math.max(120, Math.round((height * bitmap.width) / bitmap.height));
+            const layout = folderShotLayout(bitmap.width, bitmap.height, reportRows.length);
+            width = layout.imageWidth;
+            height = layout.imageHeight;
+            columnWidth = layout.colWidth;
             bitmap.close();
           } catch {
             /* 尺寸读不到时让 Excel 按原图自适应 */
           }
-          if (src) folderImage = { src, width, height };
+          if (src) folderImage = { src, width, height, columnWidth };
         }
       } catch {
         /* 截图失败不挡表格复制，L 列保留占位文字 */
@@ -5211,17 +5216,37 @@ function GroupRow({
               onChange={(e) => onChange({ ...edit, productName: e.target.value })}
               placeholder={i18n.t('kc7b5bb11')}
             />
-            <span className="hint" style={{ flex: '0 0 auto' }}>
-              运营
-            </span>
-            <input
-              className="input"
-              style={{ flex: '0 0 92px', width: 92 }}
-              value={edit.operator || ''}
-              onChange={(e) => onChange({ ...edit, operator: e.target.value })}
-              placeholder="姓名"
-              title={edit.operator ? edit.operator : '未查到运营：生成 Excel 时会再按 SKU 兜底查询'}
-            />
+            <div
+              style={{
+                flex: '0 0 auto',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '3px 8px 3px 10px',
+                borderRadius: 8,
+                background: 'color-mix(in srgb, var(--accent) 10%, #fff)',
+                border: '1px solid color-mix(in srgb, var(--accent) 38%, var(--border))',
+              }}
+            >
+              <span style={{ flex: '0 0 auto', fontWeight: 700, color: 'var(--accent-2, #c2410c)' }}>
+                运营
+              </span>
+              <input
+                className="input"
+                style={{
+                  flex: '0 0 104px',
+                  width: 104,
+                  borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))',
+                  background: '#fff',
+                  fontWeight: 600,
+                  color: '#9a3412',
+                }}
+                value={edit.operator || ''}
+                onChange={(e) => onChange({ ...edit, operator: e.target.value })}
+                placeholder="姓名"
+                title={edit.operator ? edit.operator : '未查到运营：生成 Excel 时会再按 SKU 兜底查询'}
+              />
+            </div>
           </div>
           {!String(edit.productName || '').trim() && (
             <div className="hint" style={{ marginTop: 4, marginLeft: 52, color: 'var(--warn, #d08b2c)' }}>
