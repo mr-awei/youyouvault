@@ -30,11 +30,23 @@ function esc(s: unknown): string {
     .replace(/"/g, '&quot;');
 }
 
+export interface WorkReportTableImage {
+  /** data: URL 或 Excel 可访问的图片地址 */
+  src: string;
+  width?: number;
+  height?: number;
+}
+
 /**
  * @param date 拍摄日期（YYYY-MM-DD）
  * @param rows SKU 行（末尾会自动补一行「图片上传」）
+ * @param options.folderImage 复制表格时直接放进 L 列的文件夹截图
  */
-export function buildWorkReportTable(date: string, rows: WorkReportTableRow[]) {
+export function buildWorkReportTable(
+  date: string,
+  rows: WorkReportTableRow[],
+  options: { folderImage?: WorkReportTableImage } = {}
+) {
   const mainCount = rows.length;
   const totalRows = mainCount + 1; // 末尾还有一行「图片上传」
 
@@ -55,6 +67,15 @@ export function buildWorkReportTable(date: string, rows: WorkReportTableRow[]) {
   ]);
   aoa.push(['', '', '', '图片上传', '', '', '其它', '', '', '', '', '', '']);
 
+  const folderImageSrc = String(options.folderImage?.src || '');
+  const imageWidth = Number(options.folderImage?.width) || 0;
+  const imageHeight = Number(options.folderImage?.height) || 0;
+  const folderCellHtml = folderImageSrc
+    ? `<img src="${esc(folderImageSrc)}" alt="文件夹截图"${
+        imageWidth ? ` width="${imageWidth}"` : ''
+      }${imageHeight ? ` height="${imageHeight}"` : ''} style="display:block;margin:0 auto;max-width:360px;max-height:520px;object-fit:contain;"/>`
+    : '文件夹截图';
+
   const rowsHtml: string[] = [];
   rows.forEach((r, i) => {
     let cells = '';
@@ -74,7 +95,7 @@ export function buildWorkReportTable(date: string, rows: WorkReportTableRow[]) {
       cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">待填</td>`;
       cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">待填</td>`;
       cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">100%</td>`;
-      cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">文件夹截图</td>`;
+      cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">${folderCellHtml}</td>`;
     }
     cells += `<td style="${CELL_STYLE}"></td>`; // M 主管/组长/带教
     rowsHtml.push(`<tr>${cells}</tr>`);

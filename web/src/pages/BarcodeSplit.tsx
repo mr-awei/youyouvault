@@ -2981,7 +2981,44 @@ const runScan = async () => {
       ...r,
       operator: r.operator || operators[r.sku] || '',
     }));
-    const { aoa, html } = buildWorkReportTable(shootDate, rowsWithOperator);
+
+    // 复制到 Excel 时把文件夹清单图直接放进 L 列 HTML；TSV 纯文本通道无法带图，仍保留表格数据。
+    let folderImage: { src: string; width?: number; height?: number } | undefined;
+    const shotDir = manualDir || outputDateDir;
+    if (shotDir) {
+      try {
+        const token = await getApiToken();
+        const res = await fetch(
+          omsProductFolderShotUrl(shotDir, manualDir ? 1 : shotDepth),
+          token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+        );
+        if (res.ok) {
+          const blob = await res.blob();
+          const src = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(blob);
+          });
+          let width: number | undefined;
+          let height: number | undefined;
+          try {
+            const bitmap = await createImageBitmap(blob);
+            const scale = Math.min(1, 360 / bitmap.width, 520 / bitmap.height);
+            width = Math.round(bitmap.width * scale);
+            height = Math.round(bitmap.height * scale);
+            bitmap.close();
+          } catch {
+            /* 尺寸读不到时让 Excel 按原图自适应 */
+          }
+          if (src) folderImage = { src, width, height };
+        }
+      } catch {
+        /* 截图失败不挡表格复制，L 列保留占位文字 */
+      }
+    }
+
+    const { aoa, html } = buildWorkReportTable(shootDate, rowsWithOperator, { folderImage });
     const tsv = aoa.map((r) => r.join('\t')).join('\n');
     try {
       const CI = (window as unknown as { ClipboardItem?: typeof ClipboardItem }).ClipboardItem;
@@ -2992,7 +3029,11 @@ const runScan = async () => {
             'text/html': new Blob([html], { type: 'text/html' }),
           }),
         ]);
-        onToast('表格已复制，直接粘贴到 Excel（日期与右侧五列已按模板通栏）');
+        onToast(
+          folderImage
+            ? '表格和文件夹截图已复制，直接粘贴到 Excel（截图在 L 列）'
+            : '表格已复制，直接粘贴到 Excel（日期与右侧五列已按模板通栏）'
+        );
         return;
       }
     } catch {
@@ -5143,39 +5184,35 @@ function GroupRow({
             </label>
           </div>
 
-          {/* 产品名 / 运营：产品名写入图片标签；运营进工作日报 C 列，均可手工修正 */}
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' }}>
-            <span className="hint" style={{ width: 44 }}>
+          {/* 产品名 / 运营同一行：产品名占满剩余空间，运营只留四五个汉字宽度 */}
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'nowrap' }}>
+            <span className="hint" style={{ width: 44, flex: '0 0 44px' }}>
               {i18n.t('kc6afa029')}
             </span>
             <input
               className="input"
-              style={{ flex: '1 1 260px' }}
+              style={{ flex: '1 1 auto', minWidth: 0 }}
               value={edit.productName || ''}
               onChange={(e) => onChange({ ...edit, productName: e.target.value })}
               placeholder={i18n.t('kc7b5bb11')}
             />
-            {!String(edit.productName || '').trim() && (
-              <span className="hint" style={{ color: 'var(--warn, #d08b2c)' }}>
-                产品名为空：Excel 品名会缺失，上传也会跳过名称核对（不挡流程，能补就补）
-              </span>
-            )}
-          </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' }}>
-            <span className="hint" style={{ width: 44 }}>
+            <span className="hint" style={{ flex: '0 0 auto' }}>
               运营
             </span>
             <input
               className="input"
-              style={{ flex: '1 1 260px' }}
+              style={{ flex: '0 0 92px', width: 92 }}
               value={edit.operator || ''}
               onChange={(e) => onChange({ ...edit, operator: e.target.value })}
-              placeholder="OMS 设计单发起人"
+              placeholder="姓名"
+              title={edit.operator ? edit.operator : '未查到运营：生成 Excel 时会再按 SKU 兜底查询'}
             />
-            {!String(edit.operator || '').trim() && (
-              <span className="hint">未查到运营：生成 Excel 时会再按 SKU 兜底查询</span>
-            )}
           </div>
+          {!String(edit.productName || '').trim() && (
+            <div className="hint" style={{ marginTop: 4, marginLeft: 52, color: 'var(--warn, #d08b2c)' }}>
+              产品名为空：Excel 品名会缺失，上传也会跳过名称核对（不挡流程，能补就补）
+            </div>
+          )}
 
           {group.candidates.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8, alignItems: 'center' }}>
