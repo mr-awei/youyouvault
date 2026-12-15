@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { phashFromGrey32 } from './phash.js';
 import { dominantFromRaw } from './color.js';
 import { decodeHeifFile } from './lib/heif.js';
+import { encodePreview } from './lib/image-encode.js';
 
 /**
  * 派生资产 worker：一张图只做「一次整图解码」，其余全部由这份像素派生。
@@ -85,11 +86,13 @@ parentPort.on('message', async (job) => {
     const { data, info, meta } = await decodeOnce(source, file);
 
     // 2) 缩略图 JPEG 从这份像素编码（不再二次解码）
-    const jpeg = await sharp(data, {
-      raw: { width: info.width, height: info.height, channels: info.channels },
-    })
-      .jpeg({ quality: THUMB_QUALITY, chromaSubsampling: '4:2:0' })
-      .toBuffer();
+    const jpeg = await encodePreview(
+      sharp(data, {
+        raw: { width: info.width, height: info.height, channels: info.channels },
+      }),
+      'jpeg',
+      THUMB_QUALITY
+    ).toBuffer();
 
     // 3) pHash / 主色同样从这份像素派生
     const grey = await sharp(data, {

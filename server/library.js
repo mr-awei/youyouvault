@@ -25,6 +25,7 @@ import { decodeHeifBuffer, decodeHeifFile } from './lib/heif.js';
 import { parseExif } from './lib/exif.js';
 import { resolveTakenAt } from './lib/taken-at.js';
 import * as nd from './lib/nondestructive.js';
+import { copyJpegMeta, encodeBest, encodePreview, readSource } from './lib/image-encode.js';
 
 const jpegtran = typeof jpegtranPkg === 'string' ? jpegtranPkg : jpegtranPkg.default;
 
@@ -477,11 +478,13 @@ export async function ensureThumb(id, absPath, { force = false } = {}) {
       }
       return target;
     }
-    await sharp(absPath, { failOn: 'none' })
-      .rotate()
-      .resize({ width: 640, withoutEnlargement: true })
-      .jpeg({ quality: 80, mozjpeg: true })
-      .toFile(target);
+    await encodePreview(
+      sharp(absPath, { failOn: 'none' })
+        .rotate()
+        .resize({ width: 640, withoutEnlargement: true }),
+      'jpeg',
+      80
+    ).toFile(target);
     // 写回 DB：批量导入的「这张已处理过」判断看的是 thumb 字段，
     // 懒补全（浏览时现补）不写回的话，下次扫描会把这些图再派生一遍
     if (getLibraryGeneration() === gen) {
@@ -548,57 +551,44 @@ async function rotateImageInner(id, dir = 'cw') {
   const angle = dir === 'ccw' ? -90 : 90;
   const meta = await sharp(row.abs_path, { failOn: 'none' }).metadata();
   const format = meta.format || 'jpeg';
+  const src = await readSource(row.abs_path); // WebP 句柄 + EXIF 搬运都要这份字节
+  const orientation = Number(meta.orientation || 1);
 
   let data;
   let info;
 
-  if (format === 'jpeg') {
-    // 无损旋转：不改像素，只改角度。要求宽高为 MCU 整数倍，否则回退 re-encode
+  // JPEG 且方向已是「正」的：jpegtran 无损旋转，DCT 系数不动、像素零损失。
+  // -copy all 把 EXIF/DPI/ICC 一起带走（以前是 -copy comments，EXIF 含 DPI 全丢）；
+  // 唯一要改的是 Orientation —— 像素已经转过了，留着旧方向值会被别的软件再转一次。
+  if (format === 'jpeg' && orientation === 1 && fs.existsSync(jpegtran)) {
     const tmp = `${row.abs_path}.rotated`;
     try {
       execFileSync(jpegtran, [
         '-rotate',
         String(angle === -90 ? 270 : 90),
         '-copy',
-        'comments', // 丢弃 EXIF（含可能的 Orientation），避免部分软件二次旋转
+        'all',
         '-outfile',
         tmp,
         row.abs_path,
       ]);
       const buf = await fsp.readFile(tmp);
       const m = await sharp(buf, { failOn: 'none' }).metadata();
-      data = buf;
+      data = copyJpegMeta(buf, buf, 1); // 只把 Orientation 改成 1，其余段原样
       info = { width: m.width, height: m.height };
     } catch {
-      // 极少数尺寸不满足无损条件的 JPEG：回退到最高质量重编码
-      const r = await sharp(row.abs_path, { failOn: 'none' })
-        .rotate(angle)
-        .jpeg({ quality: 100, mozjpeg: true })
-        .toBuffer({ resolveWithObject: true });
-      data = r.data;
-      info = r.info;
+      data = null; // 尺寸不满足无损条件 → 走下面的统一重编码
     } finally {
       await removeFileRetry(tmp);
     }
-  } else if (format === 'png') {
-    const r = await sharp(row.abs_path, { failOn: 'none' })
-      .rotate(angle)
-      .png()
-      .toBuffer({ resolveWithObject: true });
-    data = r.data;
-    info = r.info;
-  } else if (format === 'webp') {
-    const r = await sharp(row.abs_path, { failOn: 'none' })
-      .rotate(angle)
-      .webp({ lossless: true })
-      .toBuffer({ resolveWithObject: true });
-    data = r.data;
-    info = r.info;
-  } else {
-    const r = await sharp(row.abs_path, { failOn: 'none' })
-      .rotate(angle)
-      .jpeg({ quality: 100, mozjpeg: true })
-      .toBuffer({ resolveWithObject: true });
+  }
+
+  if (!data) {
+    // 需要重采样（含带方向标记、PNG/WebP/AVIF）：统一成品编码器，q100 + 保 EXIF/DPI
+    const r = await encodeBest(sharp(src || row.abs_path, { failOn: 'none' }).rotate(angle), format, {
+      density: meta.density,
+      exifFrom: src,
+    });
     data = r.data;
     info = r.info;
   }
@@ -1149,7 +1139,11 @@ export async function setCustomThumb(id, buf, _fmt = 'png') {
   if (!row) throw new Error('图片不存在');
   await ensureThumbDirFor(id);
   const target = thumbPathFor(id);
-  await sharp(buf).rotate().resize(640, 640, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 86 }).toFile(target);
+  await encodePreview(
+    sharp(buf).rotate().resize(640, 640, { fit: 'inside', withoutEnlargement: true }),
+    'jpeg',
+    86
+  ).toFile(target);
   // cover_ver 自增 = 缩略图 URL 换版本（原文件没动，fs_mtime 变不了）
   db.prepare('UPDATE images SET thumb = ?, cover_ver = cover_ver + 1 WHERE id = ?').run(target, id);
   return target;

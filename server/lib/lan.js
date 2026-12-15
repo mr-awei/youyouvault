@@ -25,6 +25,7 @@ import { existingPreviewPath, existingThumbPath, ensurePreview, mtimeOf } from '
 import { hiddenImagesClause } from './privacy.js';
 import { ensureFolderByRelDir, linkImageToFolder } from '../folders.js';
 import * as nd from './nondestructive.js';
+import { encodePreview } from './image-encode.js';
 
 const TOKEN_FILE = path.join(DATA_DIR, '.lan-token');
 const MAX_UPLOAD = 60 * 1024 * 1024;
@@ -837,11 +838,13 @@ export function buildLanApp(tokenOrGetter) {
     // 现做一张 640 的临时图（只在内存里），够看清网格即可。
     if (req.lanShare && req.lanShare.allowDownload === false) {
       try {
-        const buf = await sharp(row.abs_path, { failOn: 'none' })
-          .rotate()
-          .resize({ width: 640, height: 640, fit: 'inside', withoutEnlargement: true })
-          .jpeg({ quality: 78 })
-          .toBuffer();
+        const buf = await encodePreview(
+          sharp(row.abs_path, { failOn: 'none' })
+            .rotate()
+            .resize({ width: 640, height: 640, fit: 'inside', withoutEnlargement: true }),
+          'jpeg',
+          78
+        ).toBuffer();
         res.set('Content-Type', 'image/jpeg');
         res.set('Cache-Control', 'no-store');
         return res.send(buf);

@@ -10,6 +10,7 @@ import { db } from '../db.js';
 import * as nd from '../lib/nondestructive.js';
 import { bumpUsage } from '../lib/usage.js';
 import { kindOfPath } from '../lib/media-kind.js';
+import { encodeForExport } from '../lib/image-encode.js';
 import { existingPreviewPath, existingThumbPath, ensurePreview, mtimeOf } from '../thumbs.js';
 import {
   noteForegroundEnd,
@@ -39,15 +40,13 @@ async function encodeEntry(row, format, quality, maxSide, srcPath = row.abs_path
   const kind = row.media_kind || 'image';
   if (kind !== 'image' && kind !== 'gif') return null;
   let pipe = sharp(srcPath, { failOn: 'none' }).rotate();
+  const meta = await sharp(srcPath, { failOn: 'none' }).metadata().catch(() => null);
   // 非破坏编辑后的成品尺寸和库里记录的不一样，转码限宽以实际文件为准
   let w = row.width || 0;
   let h = row.height || 0;
-  if (maxSide > 0) {
-    const meta = await sharp(srcPath, { failOn: 'none' }).metadata().catch(() => null);
-    if (meta?.width && meta?.height) {
-      w = meta.width;
-      h = meta.height;
-    }
+  if (maxSide > 0 && meta?.width && meta?.height) {
+    w = meta.width;
+    h = meta.height;
   }
   if (maxSide > 0 && Math.max(w, h) > maxSide) {
     pipe = pipe.resize({
@@ -57,11 +56,9 @@ async function encodeEntry(row, format, quality, maxSide, srcPath = row.abs_path
       withoutEnlargement: true,
     });
   }
-  if (format === 'png') pipe = pipe.png({ compressionLevel: 9 });
-  else if (format === 'webp') pipe = pipe.webp({ quality });
-  else if (format === 'avif') pipe = pipe.avif({ quality: Math.min(90, quality) });
-  else pipe = pipe.jpeg({ quality, mozjpeg: true });
-  return pipe.toBuffer();
+  // 与单张导出同一个编码器：质量照用户选的，但 EXIF/DPI 必须带走
+  const { data } = await encodeForExport(pipe, format, { quality, density: meta?.density });
+  return data;
 }
 
 export function register(app, ctx) {
@@ -332,7 +329,7 @@ export function register(app, ctx) {
     }
     const rawFormat = String(opts.format || '').toLowerCase();
     const format = ZIP_FORMATS.has(rawFormat) ? rawFormat : '';
-    const quality = Math.min(100, Math.max(40, Number(opts.quality) || 90));
+    const quality = Math.min(100, Math.max(40, Number(opts.quality) || 100));
     const maxSide = Math.min(12000, Math.max(0, Math.round(Number(opts.maxSide) || 0)));
     const zipName = format ? `图库导出_${rows.length}张_${ZIP_EXT[format]}.zip` : `图库导出_${rows.length}张.zip`;
 

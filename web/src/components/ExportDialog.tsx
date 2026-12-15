@@ -38,7 +38,7 @@ export default function ExportDialog({ item, ids, onClose, onToast }: Props) {
   const list = ids && ids.length ? ids : null;
   const batch = !!list;
   const [format, setFormat] = useState(batch ? '' : 'jpeg');
-  const [quality, setQuality] = useState(90);
+  const [quality, setQuality] = useState(100); // 默认最高档：导出默认不掉画质
   const [maxSide, setMaxSide] = useState(0);
   const [busy, setBusy] = useState(false);
 

@@ -19,6 +19,7 @@ import { extOf, isDesignExt, isHeifExt, isRawExt } from './media-kind.js';
 import { decodePsdComposite } from './psd-decode.js';
 import { readEmbeddedPreviews } from './raw-preview.js';
 import { heifSharp } from './heif.js';
+import { encodePreview } from './image-encode.js';
 
 /** 打包成 zip 的设计文件：预览图在固定几个位置 */
 const ZIP_PREVIEW_EXTS = new Set(['sketch', 'xd', 'fig']);
@@ -313,10 +314,11 @@ export async function designThumbJpeg(absPath, { width = 640, quality = 80 } = {
      */
     let ori = Number(meta.orientation) || 1;
     if (ori === 1 && isRawExt(ext)) ori = await sourceOrientation(absPath);
-    const buffer = await applyOrientation(input, ori)
-      .resize({ width, withoutEnlargement: true })
-      .jpeg({ quality, mozjpeg: true })
-      .toBuffer();
+    const buffer = await encodePreview(
+      applyOrientation(input, ori).resize({ width, withoutEnlargement: true }),
+      'jpeg',
+      quality
+    ).toBuffer();
     const size = orientedSize(meta.width || 0, meta.height || 0, ori);
     return { buffer, width: size.width, height: size.height };
   } catch (err) {

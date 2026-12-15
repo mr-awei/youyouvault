@@ -21,7 +21,8 @@ import { getImage, indexPhash, ingest, toDTO, translateError, writeFileAtomic } 
 import { pushEditBackup } from './undo.js';
 import { detectFocus } from './focus.js';
 import * as nd from './nondestructive.js';
-import { cropImageData, encodeCrop, snapRectToMcu } from './lossless-crop.js';
+import { cropImageData, snapRectToMcu } from './lossless-crop.js';
+import { encodeBest, readSource } from './image-encode.js';
 
 /** 支持的预设裁切比例（宽:高）。orig = 保持原图比例，free = 自由框选 */
 export const CROP_RATIOS = ['free', 'orig', '1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'];
@@ -731,13 +732,9 @@ export function applyAdjust(pipeline, p) {
   return s;
 }
 
-/** 按原文件格式编码（JPEG 高质量重编码；PNG/WebP 用无损档） */
-export async function encode(pipeline, format) {
-  if (format === 'png') return pipeline.png({ compressionLevel: 9 }).toBuffer({ resolveWithObject: true });
-  if (format === 'webp') return pipeline.webp({ quality: 95 }).toBuffer({ resolveWithObject: true });
-  if (format === 'avif') return pipeline.avif({ quality: 60 }).toBuffer({ resolveWithObject: true });
-  return pipeline.jpeg({ quality: 95, mozjpeg: true }).toBuffer({ resolveWithObject: true });
-}
+/* 编码统一走 lib/image-encode.js 的 encodeBest —— 这个文件里不再保留第二套编码参数。
+   历史：这里曾有一个 encode()（q95 + mozjpeg、无元数据），调色/擦除写回都用它，
+   结果 8MB → 700KB、DPI 350 → 96；现在成品路径全量改调 encodeBest。 */
 
 /** 居中最大可用框（按目标宽高比），用于预设比例与批量裁切 */
 function centerRect(W, H, ratioW, ratioH) {
@@ -1019,12 +1016,17 @@ async function cropInner(id, row, opts) {
   // DPI 也从 350 掉成 96 —— 裁一刀等于重新压了一次图。
   let data;
   let info;
+  const srcBuf = await readSource(row.abs_path); // 元数据搬运 + 避免解码器占着源文件句柄
   if (resizeTo) {
-    const pipeline = sharp(row.abs_path, { failOn: 'none' })
+    const pipeline = sharp(srcBuf || row.abs_path, { failOn: 'none' })
       .rotate() // 先按 EXIF 摆正
       .extract(rect)
       .resize(resizeTo.width, resizeTo.height, { fit: 'fill' });
-    const r = await encodeCrop(pipeline, format);
+    const srcMeta = await sharp(srcBuf || row.abs_path, { failOn: 'none' }).metadata();
+    const r = await encodeBest(pipeline, format, {
+      density: srcMeta.density,
+      exifFrom: srcBuf,
+    });
     data = r.data;
     info = r.info;
   } else {
@@ -1076,7 +1078,8 @@ async function adjustInner(id, row, p, raw) {
   }
   const meta = await sharp(row.abs_path, { failOn: 'none' }).metadata();
   const format = meta.format || 'jpeg';
-  let input = sharp(row.abs_path, { failOn: 'none' }).rotate();
+  const src = await readSource(row.abs_path); // 元数据载体：调色走 raw 后管线里没有 EXIF 了
+  let input = sharp(src || row.abs_path, { failOn: 'none' }).rotate();
   // 除锐化/清晰度外的所有颜色调整都在 applyRaw 逐像素做（与前端预览 renderPixels 同一套公式）
   if (needsRaw(p)) {
     const rawBuf = await input.raw().toBuffer({ resolveWithObject: true });
@@ -1085,6 +1088,9 @@ async function adjustInner(id, row, p, raw) {
       raw: { width: rawBuf.info.width, height: rawBuf.info.height, channels: rawBuf.info.channels },
     });
   }
-  const { data, info } = await encode(applyAdjust(input, p), format);
+  const { data, info } = await encodeBest(applyAdjust(input, p), format, {
+    density: meta.density,
+    exifFrom: src,
+  });
   return persistEdit(id, row, data, info, raw, 'edit');
 }

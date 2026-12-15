@@ -24,24 +24,12 @@ import os from 'node:os';
 import path from 'node:path';
 import jpegtranPkg from 'jpegtran-bin';
 import sharp from 'sharp';
+import { encodeBest } from './image-encode.js';
 
 const jpegtran = typeof jpegtranPkg === 'string' ? jpegtranPkg : jpegtranPkg.default;
 
 /** iMCU 边长：4:2:0 是 16，其余抽样方式也都整除 16，所以 16 对齐对所有 JPEG 都安全 */
 const MCU = 16;
-
-/** 按格式给最高质量档编码（裁剪专用：宁可文件大一点，也不许掉画质、不许丢 DPI/EXIF） */
-export function encodeCrop(pipeline, format) {
-  // withMetadata：EXIF / DPI / ICC 原样写回（rotate() 之后方向标记会被置为 1，不会二次旋转）
-  const p = pipeline.withMetadata();
-  if (format === 'png') return p.png({ compressionLevel: 9 }).toBuffer({ resolveWithObject: true });
-  if (format === 'webp') return p.webp({ quality: 100, smartSubsample: false }).toBuffer({ resolveWithObject: true });
-  if (format === 'avif') return p.avif({ quality: 90 }).toBuffer({ resolveWithObject: true });
-  if (format === 'tiff') return p.tiff({ quality: 100 }).toBuffer({ resolveWithObject: true });
-  // 4:4:4 = 不做色度抽样；q100 = 量化表全 1。这一档的像素误差在 1 以内，相当于「视觉无损」。
-  // 不用 mozjpeg：它在这一档要多花 20 倍时间（16MP 5.2s → 0.27s）却几乎不省体积。
-  return p.jpeg({ quality: 100, chromaSubsampling: '4:4:4' }).toBuffer({ resolveWithObject: true });
-}
 
 function runJpegtran(args) {
   return new Promise((resolve, reject) => {
@@ -141,12 +129,11 @@ async function tryLosslessJpeg(srcPath, rect, meta) {
  * @returns {Promise<{data:Buffer,width:number,height:number,format:string,lossless:boolean}>}
  */
 export async function cropImageData(srcPath, rect, opts = {}) {
-  // WebP 例外：libwebp 的解码器会把源文件映射住，读一次之后这个进程既不能改名也不能删除它
-  // —— 原地裁剪就成了「永远 EPERM」。这类格式先读进 Buffer，后面一律不再碰路径。
-  // 其它格式（JPEG/PNG/AVIF…）读一下就放开，继续走路径，省掉一次整车读。
-  const holdPath = String(path.extname(srcPath)).toLowerCase() === '.webp';
-  const input = holdPath ? await fsp.readFile(srcPath) : srcPath;
-  const meta = await sharp(input, { failOn: 'none' }).metadata();
+  // 一律先读成 Buffer：WebP 例外（libwebp 会把源文件映射住，读一次之后这个进程
+  // 既不能改名也不能删除它，原地裁剪就成了「永远 EPERM」），
+  // 另外 JPEG 的 EXIF/ICC 要靠这份字节整段搬进成品，读一次两头都用。
+  const srcBuf = await fsp.readFile(srcPath);
+  const meta = await sharp(srcBuf, { failOn: 'none' }).metadata();
   const rawW = Number(meta.width || 0);
   const rawH = Number(meta.height || 0);
   if (!rawW || !rawH) throw new Error('无法读取图片尺寸');
@@ -159,17 +146,18 @@ export async function cropImageData(srcPath, rect, opts = {}) {
   const r = normalizeRect(rect, W, H);
   // 框等于整图：不裁（避免无意义重编码）
   if (r.left === 0 && r.top === 0 && r.width === W && r.height === H) {
-    const data = await fsp.readFile(srcPath);
-    return { data, width: W, height: H, format, lossless: true };
+    return { data: srcBuf, width: W, height: H, format, lossless: true };
   }
 
   const lossless = await tryLosslessJpeg(srcPath, r, meta);
   if (lossless) return lossless;
 
-  // 重编码一律从内存里的那份数据出发（WebP 已在上面读成 Buffer）：
-  // 不再让解码器碰源文件，写回时才能正常改名覆盖。
-  const pipeline = sharp(input, { failOn: 'none' }).rotate().extract(r);
-  const { data, info } = await encodeCrop(pipeline, format);
+  // 重编码从内存里的那份字节出发：不再让解码器碰源文件，写回时才能正常改名覆盖。
+  const pipeline = sharp(srcBuf, { failOn: 'none' }).rotate().extract(r);
+  const { data, info } = await encodeBest(pipeline, format, {
+    density: meta.density,
+    exifFrom: srcBuf,
+  });
   return { data, width: info.width, height: info.height, format, lossless: false };
 }
 

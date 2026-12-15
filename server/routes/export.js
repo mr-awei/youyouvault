@@ -8,6 +8,7 @@ import { buildGalleryHtml, safeFileName, MAX_ITEMS } from '../gallery-export.js'
 import { eagleExportPreview, exportEagleLibrary } from '../lib/eagle-export.js';
 import { startEagleExportJob } from '../eagle-export-job.js';
 import { bumpUsage } from '../lib/usage.js';
+import { encodeForExport } from '../lib/image-encode.js';
 
 const FORMATS = new Set(['jpeg', 'png', 'webp', 'avif']);
 const MIME = { jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', avif: 'image/avif' };
@@ -56,7 +57,8 @@ export function register(app, ctx) {
 
       const raw = String(req.query.format || 'jpeg').toLowerCase();
       const format = FORMATS.has(raw) ? raw : 'jpeg';
-      const quality = Math.min(100, Math.max(40, Number(req.query.quality) || 90));
+      // 默认最高档：不主动帮用户"省体积"，要小图让他在导出面板里自己调
+      const quality = Math.min(100, Math.max(40, Number(req.query.quality) || 100));
       const maxSide = Math.min(12000, Math.max(0, Math.round(Number(req.query.maxSide) || 0)));
 
       try {
@@ -72,12 +74,9 @@ export function register(app, ctx) {
             withoutEnlargement: true,
           });
         }
-        if (format === 'png') pipe = pipe.png({ compressionLevel: 9 });
-        else if (format === 'webp') pipe = pipe.webp({ quality });
-        else if (format === 'avif') pipe = pipe.avif({ quality: Math.min(90, quality) });
-        else pipe = pipe.jpeg({ quality, mozjpeg: true });
-
-        const buf = await pipe.toBuffer();
+        // 导出统一走成品编码器：用户选的 quality 照用，但 EXIF/DPI 一并带走
+        // （以前这里没有 withMetadata，导出来的图 DPI 直接掉成 72）
+        const { data: buf } = await encodeForExport(pipe, format, { quality, density: meta.density });
         const base = path.basename(row.abs_path, path.extname(row.abs_path));
         const ext = format === 'jpeg' ? 'jpg' : format;
         res.setHeader('Content-Type', MIME[format]);

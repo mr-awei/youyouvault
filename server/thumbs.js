@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { getThumbDir } from './db.js';
 import { designThumbJpeg, isDesignLikePath } from './lib/design-thumb.js';
 import { kindOfPath } from './lib/media-kind.js';
+import { encodePreview } from './lib/image-encode.js';
 
 /**
  * 缩略图按 id 分桶存储：thumbs/<id%256 的两位 hex>/<id>.jpg
@@ -155,11 +156,13 @@ export async function ensurePreview(id, absPath, known = null) {
             .metadata()
             .catch(() => null);
     const edge = previewEdgeFor(meta?.width, meta?.height);
-    await sharp(absPath, { failOn: 'none' })
-      .rotate() // 按 EXIF 摆正，和浏览器显示原图的方向一致
-      .resize({ width: edge, height: edge, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality: 80, progressive: true, chromaSubsampling: '4:2:0' })
-      .toFile(tmp);
+    await encodePreview(
+      sharp(absPath, { failOn: 'none' })
+        .rotate() // 按 EXIF 摆正，和浏览器显示原图的方向一致
+        .resize({ width: edge, height: edge, fit: 'inside', withoutEnlargement: true }),
+      'jpeg',
+      80
+    ).toFile(tmp);
     await fsp.rename(tmp, target);
     return target;
   } catch (err) {

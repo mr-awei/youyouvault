@@ -25,7 +25,8 @@ import {
 import { DATA_DIR } from '../config.js';
 import { suggestDateFolder } from '../lib/barcode-naming.js';
 import { applyAdjust, applyRaw, buildLuts, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
-import { cropFileInPlace, encodeCrop, snapRectToMcu } from '../lib/lossless-crop.js';
+import { cropFileInPlace, snapRectToMcu } from '../lib/lossless-crop.js';
+import { encodeBest, encodePreview } from '../lib/image-encode.js';
 import { edgeFallback } from '../lib/edge-fallback.js';
 import { previewCacheFile, readPreview, writePreview } from '../preview-cache.js';
 
@@ -421,7 +422,7 @@ async function cropAndReplace(abs, left, top, width, height, tag) {
     const tmp = path.join(dir, `.crop-${Date.now()}-${tag}.jpg`);
     try {
       // HEIC 只能解码后重新编码，用「视觉无损」档，别在裁切这一步再压一次
-      const { data } = await encodeCrop(img.extract(rect), 'jpeg');
+      const { data } = await encodeBest(img.extract(rect), 'jpeg');
       await fsp.writeFile(tmp, data);
       await fsp.rm(abs, { force: true });
       await fsp.rename(tmp, out);
@@ -519,6 +520,7 @@ async function composeAndReplace(abs, rect, color, masks, tag) {
   const isHeic = HEIC_EXT.has(ext);
   // 读进内存再解码：WebP 解码期间会占着源文件句柄，原地覆盖时 Windows 不给改名（EPERM）
   const input = isHeic ? null : await fsp.readFile(abs);
+  const meta = isHeic ? null : await sharp(input, { failOn: 'none' }).metadata();
 
   // 先统一解码成 raw：扩图要按像素坐标取「原图与画布的交集」，再编码一次即可
   const base = isHeic ? await heifSharp(abs) : sharp(input, { failOn: 'none' }).rotate();
@@ -600,16 +602,12 @@ async function composeAndReplace(abs, rect, color, masks, tag) {
 
   const outExt = isHeic ? '.jpg' : ext;
   const tmp = path.join(dir, `.crop-${Date.now()}-${tag}${outExt}`);
-  const pipeline = sharp(composed);
+  const format = isHeic ? 'jpeg' : formatOfExt(outExt);
+  const density = isHeic ? 0 : Number(meta?.density) || 0;
   try {
-    // 扩图/补色必须重新合成，只能在编码这一档把损失压到最小（q100 + 4:4:4），
-    // 同时接住原图的 DPI —— 以前这里固定 92，纯内裁又会掉到 sharp 默认的 80。
-    const density = isHeic ? 0 : Number((await sharp(input, { failOn: 'none' }).metadata().catch(() => null))?.density) || 0;
-    const enc = density ? pipeline.withMetadata({ density }) : pipeline;
-    if (outExt === '.png') await enc.png({ compressionLevel: 9 }).toFile(tmp);
-    else if (outExt === '.webp') await enc.webp({ quality: 100, smartSubsample: false }).toFile(tmp);
-    else if (outExt === '.avif') await enc.avif({ quality: 90 }).toFile(tmp);
-    else await enc.jpeg({ quality: 100, chromaSubsampling: '4:4:4' }).toFile(tmp);
+    // 扩图/补色同样只重编码一次，统一走成品编码器（q100/4:4:4 + 原图 EXIF/DPI）
+    const { data } = await encodeBest(sharp(composed), format, { density, exifFrom: input });
+    await fsp.writeFile(tmp, data);
     if (isHeic) {
       const out = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
       await fsp.rm(abs, { force: true });
@@ -655,22 +653,15 @@ async function adjustAndReplace(abs, params, tag) {
     pixels = await applyAdjust(sharp(pixels, { raw: rawOptions }), p).raw().toBuffer();
   }
   // 关键：从 raw 重建管线会把 EXIF / DPI / ICC 全丢掉（以前的成品 13MB → 3.8MB、
-  // DPI 350 → 72、相机信息整段消失）。所以拿原图当元数据载体，
-  // 只在最后把重算好的像素整块盖上去 —— 元数据原样带走，像素只受编码一次影响。
-  const pipeline = heic
-    ? // HEIC 解码器只读：拿不到可搬的原始元数据，至少要保住 DPI 与「已摆正」的方向标记
-      sharp(pixels, { raw: rawOptions }).withMetadata({ density: meta.density, orientation: 1 })
-    : sharp(input, { failOn: 'none' })
-        .rotate()
-        .composite([{ input: pixels, raw: rawOptions, blend: 'over' }])
-        .withMetadata();
+  // DPI 350 → 72、相机信息整段消失）。成品编码器按字节把原图的 EXIF/ICC 搬回来、
+  // DPI 显式写回 —— 不必再拿原图当 composite 载体（那要多解码一整张图）。
+  const pipeline = sharp(pixels, { raw: rawOptions });
   // 编码格式必须跟扩展名对得上：HEIC/BMP 写不出来，落成 jpg 并改名
   const kind = heic || ext === '.bmp' ? 'jpeg' : formatOfExt(ext);
-  // 编码同样走裁剪用的最高档（JPEG q100 + 4:4:4 无色度抽样）：
   // 调色本身要重写像素，是不可避免的一次重编码，但这一次不能再往下压
   // （以前 encode() 的 q95 + mozjpeg 会把 13MB 的图压成 3.8MB、4:2:0 抽样，
   //  白平衡本来就是在调颜色，色度被抽样等于把调色的精度又丢回去）。
-  const out = await encodeCrop(pipeline, kind);
+  const out = await encodeBest(pipeline, kind, { density: meta.density, exifFrom: input });
   const renameToJpg = heic || ext === '.bmp';
   if (renameToJpg) {
     const target = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
@@ -1841,11 +1832,13 @@ export function register(app, ctx) {
       if (hit) return res.send(hit);
 
       try {
-        const buf = await sharp(abs, { failOn: 'none' })
-          .rotate()
-          .resize(max, max, { fit: 'inside', withoutEnlargement: true })
-          .jpeg({ quality })
-          .toBuffer();
+        const buf = await encodePreview(
+          sharp(abs, { failOn: 'none' })
+            .rotate()
+            .resize(max, max, { fit: 'inside', withoutEnlargement: true }),
+          'jpeg',
+          quality
+        ).toBuffer();
         void writePreview(cacheFile, buf);
         res.send(buf);
       } catch {

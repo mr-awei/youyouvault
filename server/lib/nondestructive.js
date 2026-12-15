@@ -21,6 +21,7 @@ import { thumbBucketDir, ensureThumbDirFor } from '../thumbs.js';
 import { logOp } from '../oplog.js';
 import { imageBudget } from './perf-guard.js';
 import { cropRaw, effectiveSize, rotateRaw } from './nd-geometry.js';
+import { encodeBest, encodePreview, readSource } from './image-encode.js';
 
 // 纯几何运算放在 nd-geometry.js（可直接单测），这里转出手给路由/导出复用
 export { cropRaw, effectiveSize, rotateRaw };
@@ -266,6 +267,8 @@ async function applyAdjustOp(img, params) {
 
 /**
  * 把操作链渲染成图片。
+ * quality >= 100 是成品档（应用到底片、原图下载）：最高质量 + 原图 EXIF/DPI；
+ * 其余是预览档（缩略图/派生缓存），走统一预览编码器。
  * @param {object} row images 行
  * @param {any[]} ops 操作链
  * @param {{maxEdge?:number, format?:string, quality?:number}} opts maxEdge=0 表示原尺寸
@@ -292,30 +295,17 @@ export async function renderOps(row, ops, opts = {}) {
     pipeline = pipeline.resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true });
   }
 
-  if (format === 'png') {
-    const r = await pipeline.png({ compressionLevel: 9 }).toBuffer({ resolveWithObject: true });
-    return { data: r.data, width: r.info.width, height: r.info.height };
+  // 成品档：像素是 raw 重建的，EXIF/DPI 只能从源文件搬
+  if (quality >= 100) {
+    const meta = await sharp(row.abs_path, { failOn: 'none' }).metadata().catch(() => null);
+    const { data, info } = await encodeBest(pipeline, format, {
+      density: meta?.density,
+      exifFrom: await readSource(row.abs_path),
+    });
+    return { data, width: info.width, height: info.height };
   }
-  if (format === 'webp') {
-    const r = await pipeline.webp({ quality: Math.max(80, quality) }).toBuffer({ resolveWithObject: true });
-    return { data: r.data, width: r.info.width, height: r.info.height };
-  }
-  if (format === 'avif') {
-    const r = await pipeline.avif({ quality: 60 }).toBuffer({ resolveWithObject: true });
-    return { data: r.data, width: r.info.width, height: r.info.height };
-  }
-  const r = await pipeline
-    // quality=100 时切到 4:4:4 且关掉 mozjpeg（trellis 在这一档只拖时间不省体积）：
-    // 「应用到底片」要把裁切/调色写成成品，这一档等于视觉无损，不能再用 92 那种预览档。
-    .jpeg({
-      quality,
-      mozjpeg: quality < 100,
-      progressive: true,
-      // 4:4:4 = 不做色度抽样（成品档）；预览档仍用 4:2:0 省体积
-      ...(quality >= 100 ? { chromaSubsampling: '4:4:4' } : {}),
-    })
-    .toBuffer({ resolveWithObject: true });
-  return { data: r.data, width: r.info.width, height: r.info.height };
+  const { data, info } = await encodePreview(pipeline, format, quality).toBuffer({ resolveWithObject: true });
+  return { data, width: info.width, height: info.height };
 }
 
 /* --------------------- 渲染并发闸门 + 同图去重 --------------------- */
@@ -389,7 +379,7 @@ async function renderDerived(row, kind, attempt = 0) {
   const { data } = await renderOps(row, ops, {
     maxEdge,
     format,
-    quality: kind === 'full' ? 95 : 82,
+    quality: kind === 'full' ? 100 : 82, // full 是"原图"档（下载/导出），必须是成品质量
   }).catch((err) => {
     console.error('[nd-edit] 渲染失败', id, err?.message || err);
     return { data: null };

@@ -19,6 +19,7 @@ import { classifyContent } from './content-kind.js';
 import * as clip from '../clip.js';
 import * as dino from './dino.js';
 import { getImage, indexPhash, removeFileRetry, toDTO, translateError, writeFileAtomic } from '../library.js';
+import { encodeBest, readSource } from './image-encode.js';
 
 
 /** 内置增强模型。
@@ -262,6 +263,8 @@ async function enhanceImageCore(id, modelId, opts = {}) {
   let data = Buffer.alloc(0);
   /** @type {any} */
   let info = null;
+  // 增强是成品写回：像素重建后 EXIF/DPI 只能靠源字节搬回来
+  const srcBuf = await readSource(row.abs_path);
   if (!stages.length) {
     // 理论上 needed>1.001 就会产出阶段；这里只是防御（例如尺寸异常）
     stages.push({ width: newW, height: newH, scale: needed });
@@ -274,16 +277,15 @@ async function enhanceImageCore(id, modelId, opts = {}) {
       // 锐化只做最后一轮：中间轮锐化会被下一轮重采样放大成光晕
       if (model.sharpen) pipeline = pipeline.sharpen({ sigma: model.sharpen, m1: 0.5, m2: 0.2 });
       if (model.blur) pipeline = pipeline.blur(model.blur);
-      if (format === 'png') pipeline = pipeline.png();
-      else if (format === 'webp') pipeline = pipeline.webp({ quality: 92 });
-      else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
+      const out = await encodeBest(pipeline, format, { density: meta.density, exifFrom: srcBuf });
+      data = out.data;
+      info = out.info;
     } else {
       // 中间产物用无损 PNG，避免一轮 JPEG 压缩把下一轮的素材先弄脏
-      pipeline = pipeline.png();
+      const out = await pipeline.png().toBuffer({ resolveWithObject: true });
+      data = out.data;
+      info = out.info;
     }
-    const out = await pipeline.toBuffer({ resolveWithObject: true });
-    data = out.data;
-    info = out.info;
     source = data; // 下一轮直接吃上一轮的像素
     if (typeof opts.onProgress === 'function') {
       opts.onProgress(Math.min(0.95, ((i + 1) / stages.length) * 0.9), { indeterminate: false });
@@ -376,10 +378,11 @@ async function enhanceImageOnnxSr(id, row, target, model, onProgress, tuning = {
         kernel: 'lanczos3',
       });
     }
-    if (format === 'png') pipeline = pipeline.png();
-    else if (format === 'webp') pipeline = pipeline.webp({ quality: 92 });
-    else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
-    const { data, info } = await pipeline.toBuffer({ resolveWithObject: true });
+    // 成品写回统一走成品编码器：q100/4:4:4 + 原图 EXIF/DPI（以前这里是 q92，放大后再压一道）
+    const { data, info } = await encodeBest(pipeline, format, {
+      density: meta.density,
+      exifFrom: await readSource(row.abs_path),
+    });
     return await writeEnhancedBuffer(id, row, data, info);
   } finally {
     for (const t of tmps) {
@@ -421,10 +424,11 @@ async function enhanceImageTransformer(id, row, target, modelId, onProgress) {
         kernel: 'lanczos3',
       });
     }
-    if (format === 'png') pipeline = pipeline.png();
-    else if (format === 'webp') pipeline = pipeline.webp({ quality: 92 });
-    else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
-    const { data, info } = await pipeline.toBuffer({ resolveWithObject: true });
+    // 成品写回统一走成品编码器：q100/4:4:4 + 原图 EXIF/DPI（以前这里是 q92，放大后再压一道）
+    const { data, info } = await encodeBest(pipeline, format, {
+      density: meta.density,
+      exifFrom: await readSource(row.abs_path),
+    });
     return await writeEnhancedBuffer(id, row, data, info);
   } finally {
     // 清理失败只记日志：掩盖掉真正的超分错误会让问题完全没法排查
@@ -548,11 +552,11 @@ async function enhanceImageAi(id, row, target, modelId, onProgress) {
         kernel: 'lanczos3',
       });
     }
-    if (format === 'png') pipeline = pipeline.png();
-    else if (format === 'webp') pipeline = pipeline.webp({ quality: 92 });
-    else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
-
-    const { data, info } = await pipeline.toBuffer({ resolveWithObject: true });
+    // 成品写回统一走成品编码器（q100/4:4:4 + 原图 EXIF/DPI）
+    const { data, info } = await encodeBest(pipeline, format, {
+      density: meta.density,
+      exifFrom: await readSource(row.abs_path),
+    });
     return await writeEnhancedBuffer(id, row, data, info);
   } finally {
     for (const t of tmps) {

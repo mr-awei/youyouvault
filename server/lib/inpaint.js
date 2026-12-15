@@ -13,7 +13,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import sharp from 'sharp';
 import { getImage } from '../library.js';
-import { encode, persistEdit } from './edit.js';
+import { persistEdit } from './edit.js';
+import { encodeBest, readSource } from './image-encode.js';
 
 export const INPAINT_MAX_EDGE = 1200;
 export const MASK_MAX_BYTES = 8 * 1024 * 1024;
@@ -196,9 +197,11 @@ export async function inpaintImage(id, opts = {}) {
       outBuf[i * 4 + 2] = up[i * 4 + 2];
     }
   }
-  const encoded = await encode(
+  const encoded = await encodeBest(
     sharp(outBuf, { raw: { width: W, height: H, channels: 4 } }),
-    format === 'jpg' ? 'jpeg' : format
+    format === 'jpg' ? 'jpeg' : format,
+    // 像素是 raw 重建的，元数据要靠源字节搬回来（擦除同样是成品写回）
+    { density: /** @type {any} */ (meta)?.density, exifFrom: await readSource(row.abs_path) }
   );
   const result = await persistEdit(
     id,
