@@ -681,6 +681,14 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     const i = Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/'));
     return i >= 0 ? s.slice(i + 1) : s;
   };
+  /** 输出目录 = 根/日期；根目录本身已经是同名日期文件夹时不再套一层 */
+  const joinDateDir = (root: string, folder: string) => {
+    const r = root.trim().replace(/[\\/]+$/, '');
+    const f = folder.trim();
+    if (!r) return '';
+    if (f && pathBase(r).toLowerCase() === f.toLowerCase()) return r;
+    return `${r}${r.includes('\\') ? '\\' : '/'}${f}`;
+  };
 
   /**
    * 换了源（重扫 / 重建文件夹 / 换已选文件夹）：后面步骤的结果全部作废。
@@ -1138,7 +1146,15 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         root: buildRoot,
         date: date || localToday(),
         dateFolder: buildDateFolder,
-        groups: [{ code, files: g.files, productName: edit.productName, mainSku: edit.mainSku }],
+        groups: [
+          {
+            code,
+            files: g.files,
+            productName: edit.productName,
+            operator: edit.operator || operatorNames[code] || '',
+            mainSku: edit.mainSku,
+          },
+        ],
         importToLibrary: false,
         cleanStale: false,
       });
@@ -1655,6 +1671,7 @@ const runScan = async () => {
             files: g.files,
             skip: !!edits[i]?.skip,
             productName: edits[i]?.productName || '',
+            operator: edits[i]?.operator || operatorNames[code] || '',
             mainSku: edits[i]?.mainSku || code.match(/^(\d{4,6})/)?.[1] || '',
             subfolder: subfolderFor(code),
           };
@@ -1813,9 +1830,7 @@ const runScan = async () => {
     // 日期 / 根目录改过之后重建，会在新位置再复制一整批，旧文件夹留在磁盘上没人管：
     // 后面编号 / 入库 / 上传只认新的一批，用户很容易以为旧夹里的是最终成果。
     const nextDateDir = rootDir.trim()
-      ? `${rootDir.trim().replace(/[\\/]+$/, '')}${rootDir.includes('\\') ? '\\' : '/'}${
-          dateFolder.trim() || date || localToday()
-        }`
+      ? joinDateDir(rootDir, dateFolder.trim() || date || localToday())
       : '';
     const movesBatch =
       !!applied?.dateDir &&
@@ -2395,6 +2410,7 @@ const runScan = async () => {
         folder: f.folder,
         subfolder: f.subfolder,
         productName: edit?.productName || manualNames[f.code] || '',
+        operator: edit?.operator || operatorNames[f.code] || '',
         mainSku: edit?.mainSku || code.match(/^(\d{4,6})/)?.[1] || '',
       };
     });
@@ -2649,12 +2665,7 @@ const runScan = async () => {
   // 清空日期输入时别退回 UTC：本地 0~8 点在 toISOString 里还是前一天
   const shootDate = date || localToday();
   const outputDateDir =
-    applied?.dateDir ||
-    (rootDir.trim()
-      ? `${rootDir.trim().replace(/[\\/]+$/, '')}${rootDir.includes('\\') ? '\\' : '/'}${
-          dateFolder.trim() || shootDate
-        }`
-      : '');
+    applied?.dateDir || joinDateDir(rootDir, dateFolder.trim() || shootDate);
   /** 文件夹截图要列到 SKU 层：开了「日期下一级分类」时 SKU 在日期下面第二层 */
   const shotDepth =
     applied && outputFolders.some((f) => f.folder.slice(applied.dateDir.length).split(/[\\/]/).filter(Boolean).length > 1)

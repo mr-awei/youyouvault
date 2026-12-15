@@ -46,6 +46,8 @@ export interface BarcodeApplyGroup {
   skip?: boolean;
   /** 产品名：入库时作为标签写到该组每一张图片 */
   productName?: string;
+  /** 运营：入库时作为标签写到该组每一张图片，图库可按运营名搜索 */
+  operator?: string;
   /** 5 位主 SKU：入库时作为标签写到该组每一张图片 */
   mainSku?: string;
   /** 日期文件夹下的分类子目录（如 eBay / 非eBay）；空 = 直接放日期文件夹 */
@@ -324,7 +326,14 @@ export const barcodeAPI = {
     parentFolderId?: number | null;
     /** 用于订阅入库进度（SSE barcode-import） */
     importId?: string;
-    groups: { code: string; folder: string; productName?: string; mainSku?: string; subfolder?: string }[];
+    groups: {
+      code: string;
+      folder: string;
+      productName?: string;
+      operator?: string;
+      mainSku?: string;
+      subfolder?: string;
+    }[];
   }) =>
     request<BarcodeImportResponse>('/api/barcode/import', {
       method: 'POST',

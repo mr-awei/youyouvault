@@ -20,13 +20,18 @@
  */
 import XLSX from 'xlsx-js-style';
 import JSZip from 'jszip';
-import { folderShotLayout, REPORT_ROW_HEIGHT_PX } from '../../shared/work-report-layout.mjs';
+import {
+  excelColWidthChars,
+  excelColWidthPx,
+  folderShotLayout,
+  REPORT_ROW_HEIGHT_PX,
+} from '../../shared/work-report-layout.mjs';
 
 const COLS = 12;
 /** 全表统一居中（与用户确认的版式一致）：水平 + 垂直都居中；不额外画黑色边框。 */
 const CENTER = { alignment: { horizontal: 'center', vertical: 'center' } };
 
-export { folderShotLayout, REPORT_ROW_HEIGHT_PX };
+export { excelColWidthChars, excelColWidthPx, folderShotLayout, REPORT_ROW_HEIGHT_PX };
 
 /**
  * @param {{ date: string, rows: { sku: string, name?: string, platform?: string, category?: string, operator?: string }[], folderWidthChars?: number }} input
@@ -102,7 +107,7 @@ export function buildWorkReport(input) {
     { wch: 18 }, // I 包装/安装/拆卸
     { wch: 18 }, // J 总工作时长
     { wch: 10 }, // K 进度
-    // 有截图时按截图比例、留白和合并区高度给宽；width 直接写 OOXML 字符宽度，避免表格库按 6px 误换算。
+    // 有截图时按截图比例、留白和合并区高度给宽；excelWidthChars 已按 Excel 真实字符像素公式换算并留安全余量。
     folderWidthChars ? { width: Math.round(folderWidthChars * 100) / 100 } : { wch: 20 }, // L 文件夹截图
   ];
   ws['!rows'] = Array.from({ length: aoa.length }, () => ({ hpt: 15 }));

@@ -82,6 +82,7 @@ test('保存并入库：复制、清理旧文件、建 日期/编码 层级并�
           {
             code: '45661-Y01Y0001-QD08',
             productName: '测试产品',
+            operator: '岳园月',
             mainSku: '45661',
             files: ['_MG_0001.JPG', '_MG_0002.JPG'],
           },
@@ -105,6 +106,7 @@ test('保存并入库：复制、清理旧文件、建 日期/编码 层级并�
     assert.ok(img.abs_path.startsWith(codeDir), '入库登记的是复制后的文件路径');
     const tags = img.tags.split(',');
     assert.ok(tags.includes('测试产品'), `缺少产品名标签：${img.tags}`);
+    assert.ok(tags.includes('岳园月'), `缺少运营标签（图库搜索不到运营）：${img.tags}`);
     assert.ok(tags.includes('45661-Y01Y0001-QD08'), `缺少完整编码标签：${img.tags}`);
     assert.ok(tags.includes('45661'), `缺少主 SKU 标签：${img.tags}`);
   }
@@ -305,6 +307,46 @@ test('公共来源层「新建文件夹」被剥除，旧嵌套文件递归清�
   const tags = String(srcRow.tags || '').split(',');
   assert.ok(tags.includes('浴室肥皂分配器'), `源图缺少品名标签：${srcRow.tags}`);
   assert.ok(tags.includes('46530-W02B0001-X002R9RL6V'), `源图缺少完整编码标签：${srcRow.tags}`);
+});
+
+test('输出根目录已经是同名日期文件夹时不再套一层日期', async () => {
+  const source = path.join(tmp, 'source-date');
+  const output = path.join(tmp, 'output-date', '2026-12-16');
+  fs.mkdirSync(source, { recursive: true });
+  fs.mkdirSync(output, { recursive: true });
+  await sharp({ create: { width: 100, height: 100, channels: 3, background: '#dddddd' } })
+    .jpeg()
+    .toFile(path.join(source, 'A.JPG'));
+
+  const handler = handlers.get('/api/barcode/apply');
+  let status = 200;
+  let body = null;
+  const res = {
+    status(code) {
+      status = code;
+      return this;
+    },
+    json(value) {
+      body = value;
+      return this;
+    },
+  };
+  await handler(
+    {
+      body: {
+        dir: source,
+        root: output,
+        date: '2026-12-16',
+        dateFolder: '2026-12-16',
+        groups: [{ code: '46001-Y01Y0001-QD08', productName: '测试产品', files: ['A.JPG'] }],
+      },
+    },
+    res
+  );
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(path.resolve(body.dateDir), path.resolve(output), '不能生成 output/2026-12-16/2026-12-16');
+  assert.ok(fs.existsSync(path.join(output, '46001-Y01Y0001-QD08', 'A.JPG')));
+  assert.ok(!fs.existsSync(path.join(output, '2026-12-16')), '不应多建同名日期子目录');
 });
 
 test('调整归属：子目录里的图片也能挪到另一个编码夹，重名不覆盖', async () => {

@@ -824,17 +824,24 @@ function tagKnownImage(absPath, tags) {
 }
 
 /**
- * 条码组标签：品名 / 完整编码 / 主 SKU，去重并清洗。
+ * 条码组标签：品名 / 运营 / 完整编码 / 主 SKU，去重并清洗。
  * 「建夹时给源图补标签」「建夹时入库」「第 8 步入库」共用这一份口径。
- * @param {{productName?:string, code?:string, mainSku?:string}} g
+ * @param {{productName?:string, operator?:string, code?:string, mainSku?:string}} g
  */
 function barcodeTags(g) {
   const mainSku = cleanTag(g.mainSku) || String(g.code || '').match(/^(\d{4,6})/)?.[1] || '';
   return [
     ...new Set(
-      [cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean)
+      [cleanTag(g.productName), cleanTag(g.operator), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean)
     ),
   ];
+}
+
+/** 输出目录 = 根/日期；用户把日期文件夹本身选成了根时不再套同名一层。 */
+function outputDateDir(root, dateFolderName) {
+  const base = path.basename(root);
+  if (base && base.toLowerCase() === String(dateFolderName || '').toLowerCase()) return root;
+  return path.join(root, dateFolderName);
 }
 
 /**
@@ -842,7 +849,7 @@ function barcodeTags(g) {
  * 「建夹时顺手入库」和「建完夹再点入库」是同一个落点，只允许这一套拼法，
  * 否则两条路的文件夹层级 / 标签规则会慢慢漂移。
  * @param {number|null} dateFolderId 日期层文件夹 id
- * @param {{sub?:string, folderName:string, productName?:string, code?:string, mainSku?:string}} g
+ * @param {{sub?:string, folderName:string, productName?:string, operator?:string, code?:string, mainSku?:string}} g
  *   sub 为已按路径段清洗、用 / 连接的多级分类（可为空）
  */
 function barcodeLibraryTarget(dateFolderId, g) {
@@ -1014,7 +1021,7 @@ export function register(app, ctx) {
       }
 
       const dateFolderName = safeCodeName(req.body?.dateFolder) || date;
-      const dateDir = path.join(root, dateFolderName);
+      const dateDir = outputDateDir(root, dateFolderName);
       // 落一条可追溯的日志：出过「8 个编码被写进同一层」的事故，事后要能对上当时用的目录和分组
       console.log(
         `[barcode] 创建文件夹 → ${dateDir}（源 ${dir}，${input.length} 组，入库=${importToLibrary ? '是' : '否'}）`
@@ -1140,6 +1147,7 @@ export function register(app, ctx) {
               sub,
               folderName,
               productName: g.productName,
+              operator: g.operator,
               code: g.code,
               mainSku: g.mainSku,
             });
@@ -1680,7 +1688,7 @@ export function register(app, ctx) {
       }
 
       const dateFolderName = safeCodeName(req.body?.dateFolder) || date;
-      const dateDir = path.join(root, dateFolderName);
+      const dateDir = outputDateDir(root, dateFolderName);
       await fsp.mkdir(dateDir, { recursive: true });
       notifyOnChange(dateDir);
       // 输出根目录本身就在当前库的素材目录里（例如 D:\李伟\11月）时，
@@ -1703,7 +1711,12 @@ export function register(app, ctx) {
         }
       }
       // 图库层级：库内磁盘层级（或选中的文件夹）/ 日期文件夹 /（可选分类）/ 编码
-      const dateFolderId = ensureFolderUnderParent(baseParentId, dateFolderName);
+      // root 本身就在库里且末级就是日期文件夹时，复用那一层，别再套同名一层
+      const rootLastSeg = rootSegs?.length
+        ? safeCodeName(rootSegs[rootSegs.length - 1]) || rootSegs[rootSegs.length - 1]
+        : '';
+      const rootIsDateDir = !!rootLastSeg && rootLastSeg.toLowerCase() === dateFolderName.toLowerCase();
+      const dateFolderId = rootIsDateDir ? baseParentId : ensureFolderUnderParent(baseParentId, dateFolderName);
 
       const results = [];
       let importedTotal = 0;
@@ -1808,6 +1821,7 @@ export function register(app, ctx) {
           sub,
           folderName,
           productName: g.productName,
+          operator: g.operator,
           code: g.code,
           mainSku: g.mainSku,
         });
@@ -1871,7 +1885,11 @@ export function register(app, ctx) {
         results,
         // 实际落位的图库层级（库内时是磁盘相对层级，否则是选中的父文件夹 + 日期）
         insideLibrary: !!rootSegs,
-        importPath: (rootSegs || []).concat(dateFolderName),
+        importPath: rootSegs
+          ? rootIsDateDir
+            ? rootSegs
+            : rootSegs.concat(dateFolderName)
+          : [dateFolderName],
       });
     })
   );

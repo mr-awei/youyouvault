@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
 import XLSX from 'xlsx-js-style';
-import { buildWorkReport, embedFolderShot, folderShotLayout } from '../server/lib/work-report.js';
+import {
+  buildWorkReport,
+  embedFolderShot,
+  excelColWidthChars,
+  excelColWidthPx,
+  folderShotLayout,
+} from '../server/lib/work-report.js';
+import { folderShotLayout as sharedLayout } from '../shared/work-report-layout.mjs';
 
 /** @param {Buffer} buf */
 function readSheet(buf) {
@@ -124,17 +131,28 @@ test('工作日报：运营列写入 OMS 发起人，缺省仍为空且不影响
   assert.equal(rows[1][3], '46530-W02B0001-X002R9RL6V');
 });
 
-test('工作日报：截图按合并区留白居中，并换算 L 列字符宽度', () => {
-  assert.deepEqual(folderShotLayout(900, 830, 22), {
+test('工作日报：截图按宽高同时约束，Excel 列宽换算后左右都留安全余量', () => {
+  const layout = folderShotLayout(900, 830, 22);
+  assert.deepEqual(layout, {
     endRow: 23,
     mergeHeight: 460,
-    colWidth: 497,
-    excelWidthChars: 497 / 7.33,
+    colWidth: 505,
+    excelWidthChars: 71.36,
     imageWidth: 481,
     imageHeight: 444,
-    x: 8,
+    x: 12,
     y: 8,
   });
+  // Excel 按字符宽度实际渲染的列宽必须不小于 colWidth，图片左右都有留白，不会越过边框
+  assert.ok(excelColWidthPx(layout.excelWidthChars) >= layout.colWidth);
+  assert.ok(layout.x + layout.imageWidth <= layout.colWidth - layout.x);
+  assert.ok(layout.y + layout.imageHeight <= layout.mergeHeight - layout.y);
+  // 很宽、行数很少的截图：宽度约束生效，不撑爆 L 列
+  const wide = sharedLayout(2000, 600, 4);
+  assert.ok(wide.imageWidth <= 520 - 16 - 8);
+  assert.ok(wide.x + wide.imageWidth <= wide.colWidth - wide.x);
+  assert.ok(excelColWidthPx(wide.excelWidthChars) >= wide.colWidth);
+  assert.equal(excelColWidthChars(505), 71.36);
 });
 
 test('工作日报：文件夹截图在 L 边框内锚定，不重新编码 PNG', async () => {
