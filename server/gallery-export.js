@@ -11,6 +11,7 @@
 import sharp from 'sharp';
 import { db } from './db.js';
 import { existingThumbPath, mtimeOf } from './thumbs.js';
+import { encodePreview } from './lib/image-encode.js';
 import { renderGalleryHtml } from './lib/gallery-html.js';
 
 export { escapeHtml, safeFileName, formatSize, formatDate, renderGalleryHtml } from './lib/gallery-html.js';
@@ -24,17 +25,14 @@ async function embedThumb(row) {
   // 带上 mtime：按 id 命名的缓存可能是旧库残留，导出的画廊不能出现别人的图
   const cached = existingThumbPath(row.id, mtimeOf(row.abs_path));
   try {
-    // 缓存缩略图是 640px / q80，直接塞进去体积偏大，统一再压一档
-    const buf = cached
-      ? await sharp(cached, { failOn: 'none' })
-          .resize({ width: EMBED_WIDTH, withoutEnlargement: true })
-          .jpeg({ quality: EMBED_QUALITY })
-          .toBuffer()
-      : await sharp(row.abs_path, { failOn: 'none' })
+    // 缓存缩略图是 640px 预览档，直接塞进去体积偏大，统一再缩到 480/q72。
+    // 编码也走全库唯一的预览出口 encodePreview，不再各写一份 jpeg 参数。
+    const pipe = cached
+      ? sharp(cached, { failOn: 'none' }).resize({ width: EMBED_WIDTH, withoutEnlargement: true })
+      : sharp(row.abs_path, { failOn: 'none' })
           .rotate()
-          .resize({ width: EMBED_WIDTH, withoutEnlargement: true })
-          .jpeg({ quality: EMBED_QUALITY })
-          .toBuffer();
+          .resize({ width: EMBED_WIDTH, withoutEnlargement: true });
+    const buf = await encodePreview(pipe, 'jpeg', EMBED_QUALITY).toBuffer();
     return `data:image/jpeg;base64,${buf.toString('base64')}`;
   } catch {
     return '';

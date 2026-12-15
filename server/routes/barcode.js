@@ -16,6 +16,8 @@ import { assertWritableDir } from '../lib/safe-path.js';
 import { decodeHeifFile, heifSharp } from '../lib/heif.js';
 import {
   CODE_DIR_RE as BARCODE_CODE_DIR_RE,
+  PHOTO_EXTS,
+  SKIP_SUBDIR_RE,
   listImagesDeep,
   naturalCompare,
   readLabelPhoto,
@@ -31,7 +33,6 @@ import { encodeBest, encodePreview, formatOfExt as formatOfExtName } from '../li
 import { edgeFallback } from '../lib/edge-fallback.js';
 import { previewCacheFile, readPreview, writePreview } from '../preview-cache.js';
 
-const RASTER = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif']);
 /** sharp 自带 libheif 只有 AV1 解码，HEVC（iPhone 的 HEIC）必须走 WASM */
 const HEIC_EXT = new Set(['.heic', '.heif']);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -265,8 +266,6 @@ async function collectNamingSamples(root) {
   return out;
 }
 
-/** 产品文件夹里不该继续拆开的目录：系统目录与 Eagle 资源目录 */
-const SKIP_SUBDIR_RE = /^(node_modules|@eadir|system volume information|\$recycle\.bin)$/i;
 /**
  * 编码夹（45661-Y01Y0001-QD08）：哪怕图都放在机位子目录里也算同一个产品。
  * 后半段必须带字母 —— 否则 2026-10-28 这种日期夹会被误认成编码，整批产品夹都被它挡住。
@@ -315,7 +314,7 @@ async function listSubfolders(dir, { maxDepth = 8 } = {}) {
       if (e.isDirectory()) {
         if (SKIP_SUBDIR_RE.test(e.name) || e.name.toLowerCase().endsWith('.library')) continue;
         subdirs.push(e);
-      } else if (e.isFile() && RASTER.has(path.extname(e.name).toLowerCase())) {
+      } else if (e.isFile() && PHOTO_EXTS.has(path.extname(e.name).toLowerCase())) {
         direct++;
       }
     }
@@ -652,7 +651,7 @@ async function adjustAndReplace(abs, params, tag) {
 function safeChildRel(dir, name) {
   const raw = String(name ?? '').trim().replace(/\\/g, '/');
   if (!raw || raw.includes('..') || path.isAbsolute(raw)) return '';
-  if (!RASTER.has(path.extname(raw).toLowerCase())) return '';
+  if (!PHOTO_EXTS.has(path.extname(raw).toLowerCase())) return '';
   const abs = path.resolve(dir, raw);
   return isInside(dir, abs) && abs !== path.resolve(dir) ? abs : '';
 }
@@ -1834,7 +1833,7 @@ export function register(app, ctx) {
       }
       const abs = path.resolve(root, name);
       if (!isInside(root, abs)) return res.status(400).json({ error: '文件名不合法' });
-      if (!RASTER.has(path.extname(abs).toLowerCase())) {
+      if (!PHOTO_EXTS.has(path.extname(abs).toLowerCase())) {
         return res.status(415).json({ error: '不支持的图片格式' });
       }
 

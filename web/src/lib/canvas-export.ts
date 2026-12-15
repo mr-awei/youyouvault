@@ -260,7 +260,9 @@ export async function renderCanvasPreview(
 
 export async function exportCanvasPdf(doc: CanvasDoc, items: Record<number, ImageItem>): Promise<Blob> {
   const canvas = await drawDoc(doc, items);
-  const jpegBlob = await toBlob(canvas, 'image/jpeg', 0.9);
+  // PDF 是成品导出：给浏览器支持的最高 JPEG 质量档（1.0），不再用 0.9 二次压缩。
+  // （PDF 内嵌位图只能走 JPEG/PNG；整页 PNG 体积会大到不可用，这里取高质量 JPEG。）
+  const jpegBlob = await toBlob(canvas, 'image/jpeg', 1.0);
   const jpeg = new Uint8Array(await jpegBlob.arrayBuffer());
   return buildPdf(jpeg, canvas.width, canvas.height);
 }

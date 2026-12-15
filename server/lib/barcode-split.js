@@ -22,10 +22,11 @@ import { ocrImage } from './ocr.js';
 const { MultiFormatReader, RGBLuminanceSource, BinaryBitmap, HybridBinarizer, DecodeHintType, BarcodeFormat } =
   zxing;
 
-const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif']);
+/** 条码流程认的照片扩展名（扫描 / 列图 / 接口校验共用这一份） */
+export const PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif']);
 
 /** 跳过这些子目录：系统垃圾夹和挂载缓存里的同名目录都不是素材 */
-const SKIP_SUBDIR_RE = /^(node_modules|@eadir|system volume information|\$recycle\.bin)$/i;
+export const SKIP_SUBDIR_RE = /^(node_modules|@eadir|system volume information|\$recycle\.bin)$/i;
 /**
  * 编码夹（45661-Y01Y0001-QD08）：哪怕图都放在机位子目录里也算同一个产品。
  * 后半段必须带字母 —— 否则 2026-10-28 这种日期夹会被误认成编码，整批产品夹都被它挡住。
@@ -274,7 +275,7 @@ export async function listImagesDeep(dir, { skipNestedCodeDirs = false } = {}) {
         if (SKIP_SUBDIR_RE.test(name)) continue;
         if (skipNestedCodeDirs && CODE_DIR_RE.test(name)) continue;
         await walk(abs, rel);
-      } else if (e.isFile() && IMAGE_EXTS.has(path.extname(name).toLowerCase())) {
+      } else if (e.isFile() && PHOTO_EXTS.has(path.extname(name).toLowerCase())) {
         out.push({ abs, rel });
       }
     }
