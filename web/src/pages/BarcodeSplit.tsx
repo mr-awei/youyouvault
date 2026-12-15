@@ -358,6 +358,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const [manualFolders, setManualFolders] = useState<{ name: string; rel: string; files: number }[]>([]);
   /** 手动目录里各 SKU 的 OMS 产品名（生成 Excel / 上传核对用） */
   const [manualNames, setManualNames] = useState<Record<string, string>>({});
+  /** 工作日报运营列：SKU → OMS 设计单发起人；复制表格时按需批量查询并缓存 */
+  const [operatorNames, setOperatorNames] = useState<Record<string, string>>({});
   /** 调整图片归属：来源文件夹 / 目标文件夹 / 已选图片 */
   const [moveSrc, setMoveSrc] = useState('');
   const [moveDst, setMoveDst] = useState('');
@@ -2962,14 +2964,27 @@ const runScan = async () => {
 
   /**
    * 复制成可直接粘贴进 Excel 的表格（无表头，整体居中）。
-   * 列结构与合并规则都在 lib/work-report-table.ts（与后端 xlsx 共用同一套 13 列约定，C 运营列留空）。
+   * 列结构与合并规则都在 lib/work-report-table.ts（与后端 xlsx 共用同一套 13 列约定，C 列为运营）。
    */
   const copyReportTable = async () => {
     if (!reportRows.length) {
       onToast('没有可复制的 SKU', 'error');
       return;
     }
-    const { aoa, html } = buildWorkReportTable(shootDate, reportRows);
+    // C 列运营按 OMS 设计单发起人补全；查询失败不挡复制，保留空单元格。
+    let operators = operatorNames;
+    const missingOperators = reportRows.map((r) => r.sku).filter((sku) => !(sku in operators));
+    if (missingOperators.length) {
+      try {
+        const res = await api.omsOperators(missingOperators);
+        operators = { ...operators, ...res.operators };
+        setOperatorNames(operators);
+      } catch {
+        /* 未登录/网络异常时仍可复制 SKU、品名等其余列 */
+      }
+    }
+    const rowsWithOperator = reportRows.map((r) => ({ ...r, operator: operators[r.sku] || '' }));
+    const { aoa, html } = buildWorkReportTable(shootDate, rowsWithOperator);
     const tsv = aoa.map((r) => r.join('\t')).join('\n');
     try {
       const CI = (window as unknown as { ClipboardItem?: typeof ClipboardItem }).ClipboardItem;

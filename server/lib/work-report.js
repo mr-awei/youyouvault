@@ -6,12 +6,12 @@
  * - 不输出表头：第一行就是数据，所有单元格水平 + 垂直居中
  * - 日期、今日完成工作、右侧五列（拍摄时长 / 包装安装拆卸 / 总工作时长 / 进度 / 工作成果）
  *   全部纵向合并到最后一行（含「图片上传」行）
- * - 运营列（C）与末尾主管列（M）保留但留空，不参与合并
+ * - 运营列（C）按 SKU 设计单发起人写入，查不到时留空；末尾主管列（M）留空，均不参与合并
  * - 图片上传写在 SKU 列，类别为「其它」
  * - 末尾保留一行空行；所有数据行行高 15
  *
  * 列顺序（共 13 列，与人工模板逐列对齐）：
- *   A 日期 | B 今日完成工作 | C 运营（空） | D SKU | E 品名 | F 平台 | G 类别 |
+ *   A 日期 | B 今日完成工作 | C 运营 | D SKU | E 品名 | F 平台 | G 类别 |
  *   H 拍摄时长 | I 包装/安装/拆卸 | J 总工作时长 | K 进度 | L 文件夹截图 | M 主管/组长/带教（空）
  *
  * 注意：这里用 xlsx-js-style 而不是 xlsx，因为社区版 xlsx 写文件会丢掉样式；
@@ -24,7 +24,7 @@ const COLS = 13;
 const CENTER = { alignment: { horizontal: 'center', vertical: 'center' } };
 
 /**
- * @param {{ date: string, rows: { sku: string, name?: string, platform?: string, category?: string }[] }} input
+ * @param {{ date: string, rows: { sku: string, name?: string, platform?: string, category?: string, operator?: string }[] }} input
  * @returns {Buffer}
  */
 export function buildWorkReport(input) {
@@ -38,7 +38,7 @@ export function buildWorkReport(input) {
     aoa.push([
       i === 0 ? date : '',
       i === 0 ? `产品拍摄*${count}` : '',
-      '', // C 运营：模板里就是空列，别往里塞东西
+      String(r.operator || ''), // C 运营：OMS 设计单发起人，查不到为空
       String(r.sku || ''),
       String(r.name || ''),
       String(r.platform || ''),
@@ -87,7 +87,7 @@ export function buildWorkReport(input) {
   ws['!cols'] = [
     { wch: 12 }, // A 日期
     { wch: 15 }, // B 今日完成工作
-    { wch: 10 }, // C 运营（空）
+    { wch: 10 }, // C 运营
     { wch: 30 }, // D SKU
     { wch: 24 }, // E 品名
     { wch: 10 }, // F 平台

@@ -19,6 +19,7 @@ import {
   PHOTO_EXTS,
   SKIP_SUBDIR_RE,
   listImagesDeep,
+  commonDirPrefix,
   naturalCompare,
   readLabelPhoto,
   safeCodeName,
@@ -707,24 +708,46 @@ function mergeTags(existing, extra) {
  */
 async function moveStaleFiles(folder, destFiles, dateDir, folderName) {
   if (!destFiles.length) return { moved: 0, errors: [] };
-  let entries;
+  let exists;
   try {
-    entries = await fsp.readdir(folder, { withFileTypes: true });
+    exists = (await fsp.stat(folder)).isDirectory();
   } catch {
     return { moved: 0, errors: [] };
   }
-  const keep = new Set(destFiles.map((p) => path.basename(p).toLowerCase()));
-  const stale = entries.filter((e) => e.isFile() && !keep.has(e.name.toLowerCase()));
+  if (!exists) return { moved: 0, errors: [] };
+
+  // 按「相对编码夹的路径」保留本次文件；旧版可能多套了一层「新建文件夹」，
+  // 只比 basename 会漏清嵌套旧图，也可能在不同子目录同名文件上误判。
+  const keep = new Set(
+    destFiles.map((p) => path.relative(folder, p).split(path.sep).join('/').toLowerCase())
+  );
+  /** @type {{ abs: string, rel: string }[]} */
+  const stale = [];
+  const walk = async (dir, relPrefix = '') => {
+    const entries = await fsp.readdir(dir, { withFileTypes: true });
+    for (const e of entries) {
+      const abs = path.join(dir, e.name);
+      const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        await walk(abs, rel);
+      } else if (e.isFile() && !keep.has(rel.toLowerCase())) {
+        stale.push({ abs, rel });
+      }
+    }
+  };
+  await walk(folder);
   if (!stale.length) return { moved: 0, errors: [] };
 
   const staleDir = path.join(dateDir, '.stale', `${folderName}-${Date.now()}`);
   await fsp.mkdir(staleDir, { recursive: true });
   const errors = [];
   let moved = 0;
-  for (const e of stale) {
-    const oldAbs = path.join(folder, e.name);
-    const newAbs = path.join(staleDir, e.name);
+  for (const { abs: oldAbs, rel } of stale) {
+    // 保留旧相对层级，避免不同子目录的同名文件在 .stale 里互相覆盖
+    const targetAbs = path.join(staleDir, rel);
     try {
+      await fsp.mkdir(path.dirname(targetAbs), { recursive: true });
+      const { dest: newAbs } = await resolveDest(path.dirname(targetAbs), oldAbs);
       await fsp.rename(oldAbs, newAbs);
       // 如果这张图之前已经入过库，把 abs_path 跟着改到 .stale，避免库内记录变成「文件缺失」
       try {
@@ -734,7 +757,7 @@ async function moveStaleFiles(folder, destFiles, dateDir, folderName) {
       }
       moved++;
     } catch (err) {
-      errors.push({ file: e.name, error: err instanceof Error ? err.message : String(err) });
+      errors.push({ file: rel, error: err instanceof Error ? err.message : String(err) });
     }
   }
   return { moved, errors };
@@ -786,6 +809,35 @@ async function importImageToFolder(absPath, folderId, tags, generation) {
 }
 
 /**
+ * 源文件若已被图库监听登记（用户通常直接在素材库目录上扫描），建夹复制时就把
+ * 品名/编码标签合并到源图。标签承诺的是「写进每张产品图」，不能只等第 8 步
+ * 给 D 盘副本入库；否则用户没点入库或副本在库外时，在图库里永远搜不到品名。
+ * 未登记的源文件跳过，副本仍由 importImageToFolder 在入库时写同一套标签。
+ */
+function tagKnownImage(absPath, tags) {
+  if (!tags?.length) return;
+  const row = db.prepare('SELECT id, tags FROM images WHERE abs_path = ?').get(absPath);
+  if (!row?.id) return;
+  const merged = mergeTags(row.tags, tags);
+  if (merged.join(',') === String(row.tags || '')) return;
+  setTags(row.id, merged);
+}
+
+/**
+ * 条码组标签：品名 / 完整编码 / 主 SKU，去重并清洗。
+ * 「建夹时给源图补标签」「建夹时入库」「第 8 步入库」共用这一份口径。
+ * @param {{productName?:string, code?:string, mainSku?:string}} g
+ */
+function barcodeTags(g) {
+  const mainSku = cleanTag(g.mainSku) || String(g.code || '').match(/^(\d{4,6})/)?.[1] || '';
+  return [
+    ...new Set(
+      [cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean)
+    ),
+  ];
+}
+
+/**
  * 条码组 → 图库虚拟目录 + 标签。
  * 「建夹时顺手入库」和「建完夹再点入库」是同一个落点，只允许这一套拼法，
  * 否则两条路的文件夹层级 / 标签规则会慢慢漂移。
@@ -799,13 +851,7 @@ function barcodeLibraryTarget(dateFolderId, g) {
     dateFolderId,
     sub ? `${sub}/${g.folderName}` : g.folderName
   );
-  const mainSku = cleanTag(g.mainSku) || String(g.code || '').match(/^(\d{4,6})/)?.[1] || '';
-  const tags = [
-    ...new Set(
-      [cleanTag(g.productName), cleanTag(g.code), cleanTag(mainSku)].filter(Boolean)
-    ),
-  ];
-  return { libraryFolderId, tags };
+  return { libraryFolderId, tags: barcodeTags(g) };
 }
 
 export function register(app, ctx) {
@@ -1033,6 +1079,9 @@ export function register(app, ctx) {
         /** 复制到输出目录的最终路径；同名同大小跳过的也算，重复保存时仍要补标签 */
         const destFiles = [];
         const list = Array.isArray(g.files) ? g.files : [];
+        // 整组共享的来源目录（常见的「新建文件夹」）不进输出层级；真正分叉的子目录保留
+        const commonDir = commonDirPrefix(list);
+        const groupTags = barcodeTags(g);
         for (const rel of list) {
           const src = path.resolve(dir, String(rel));
           if (!isInside(dir, src) || src === dir) {
@@ -1045,20 +1094,32 @@ export function register(app, ctx) {
               errors.push({ file: String(rel), error: '不是文件' });
               continue;
             }
-            // 源目录是多级嵌套时保留相对子目录，避免不同机位的同名文件互相覆盖
+            // 源目录是多级嵌套时保留「公共层之外」的相对子目录，避免不同机位同名文件覆盖；
+            // 但所有文件都在同一个无意义来源夹（新建文件夹）时，编码夹下直接放图片。
             const relDir = path.dirname(String(rel));
-            const destDir =
-              relDir && relDir !== '.' && relDir !== '/' ? path.join(folder, relDir) : folder;
+            const keptDir =
+              relDir && relDir !== '.' && relDir !== '/'
+                ? commonDir
+                  ? path.relative(commonDir, relDir)
+                  : relDir
+                : '';
+            const destDir = keptDir && keptDir !== '.' ? path.join(folder, keptDir) : folder;
             if (destDir !== folder) await fsp.mkdir(destDir, { recursive: true });
             const { dest, same } = await resolveDest(destDir, src, st.size);
             if (same) {
               skipped++;
               destFiles.push(dest);
-              continue;
+            } else {
+              await fsp.copyFile(src, dest);
+              copied++;
+              destFiles.push(dest);
             }
-            await fsp.copyFile(src, dest);
-            copied++;
-            destFiles.push(dest);
+            // 源图已在图库监听库里：立刻补品名/编码标签，不必等副本入库
+            try {
+              tagKnownImage(src, groupTags);
+            } catch (tagErr) {
+              console.warn('[barcode] 源图标签写入失败', rel, tagErr?.message || tagErr);
+            }
           } catch (err) {
             errors.push({ file: String(rel), error: err instanceof Error ? err.message : String(err) });
           }
@@ -1125,6 +1186,8 @@ export function register(app, ctx) {
         for (const [folder, slot] of folderDest) {
           const r = await moveStaleFiles(folder, [...new Set(slot.destFiles)], slot.folderBase, slot.folderName);
           cleanedTotal += r.moved;
+          // 旧版可能多套了一层「新建文件夹」；文件移走后把空目录一并清掉
+          if (r.moved) await pruneEmptyDirs(folder);
           if (!slot.row) continue;
           slot.row.cleaned = r.moved;
           slot.row.cleanErrors = r.errors;

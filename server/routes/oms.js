@@ -67,4 +67,20 @@ export function register(app, ctx) {
       res.json({ results });
     })
   );
+
+  /* 批量查设计单发起人（工作日报「运营」列）；单个失败降级为空，不整体报错 */
+  app.post(
+    '/api/oms/operators',
+    asyncRoute(async (req, res) => {
+      const status = await omsClient.status();
+      if (!status.configured) {
+        return res.status(400).json({ error: '尚未配置 OMS 账号', code: 'oms_not_configured' });
+      }
+      const raw = Array.isArray(req.body?.skus) ? req.body.skus : [];
+      const skus = raw.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 100);
+      if (!skus.length) return res.json({ operators: {} });
+      const operators = await omsClient.resolveOperators(skus);
+      res.json({ operators });
+    })
+  );
 }

@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import {
+  commonDirPrefix,
   groupFiles,
   isBarcodeImage,
   markDuplicates,
@@ -28,6 +29,29 @@ test('parseBarcodeText：提取完整编码', () => {
 test('parseBarcodeText：全角字符与连字符附近空白也能识别', () => {
   assert.equal(parseBarcodeText('４５６６１－Ｙ０１Ｙ０００１－ＱＤ０８').code, '45661-Y01Y0001-QD08');
   assert.equal(parseBarcodeText('45661 - Y01Y0001 - QD08').code, '45661-Y01Y0001-QD08');
+});
+
+test('parseBarcodeText：OCR 把连字符读成中文「一」且两侧有空格仍恢复完整 SKU', () => {
+  const raw = 'SKU 牧名称 2026 年 12 月 11 日 46530 一 w02B0001 一 X002R9RL6V 浴室肥皂分配器';
+  const r = parseBarcodeText(raw);
+  assert.equal(r.code, '46530-W02B0001-X002R9RL6V');
+  assert.equal(r.codeSource, 'full');
+  assert.ok(r.candidates.includes('46530-W02B0001-X002R9RL6V'));
+  assert.ok(r.candidates.includes('46530'));
+});
+
+test('parseBarcodeText：日期与英文品名不会被模糊编码误拼成完整 SKU', () => {
+  assert.equal(parseBarcodeText('主SKU：45661\nEbay 套').code, '45661');
+  assert.equal(parseBarcodeText('日期 2026-12-11 46530').code, '46530');
+});
+
+test('commonDirPrefix：整组共享的「新建文件夹」可剥除，来源分叉时保留差异层', () => {
+  assert.equal(
+    commonDirPrefix(['新建文件夹/DSC0001.JPG', '新建文件夹/sub/DSC0002.JPG']),
+    '新建文件夹'
+  );
+  assert.equal(commonDirPrefix(['a/DSC0001.JPG', 'b/DSC0002.JPG']), '');
+  assert.equal(commonDirPrefix(['DSC0001.JPG', '新建文件夹/DSC0002.JPG']), '');
 });
 
 test('parseBarcodeText：只有主 SKU 时用 SKU 作默认编码', () => {

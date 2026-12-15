@@ -232,6 +232,81 @@ test('源目录多级嵌套：复制保留相对子目录，不同机位的同�
   assert.ok(fs.existsSync(path.join(codeDir, '2.JPG')), '根目录的图仍然落在根目录');
 });
 
+test('公共来源层「新建文件夹」被剥除，旧嵌套文件递归清理，源图补标签', async () => {
+  const source = path.join(tmp, 'source-flat', '新建文件夹 (15)');
+  const output = path.join(tmp, 'output-flat');
+  fs.mkdirSync(source, { recursive: true });
+  fs.mkdirSync(output, { recursive: true });
+  for (const name of ['DSC0001.JPG', 'DSC0002.JPG']) {
+    await sharp({ create: { width: 160, height: 160, channels: 3, background: '#e5e5e5' } })
+      .jpeg()
+      .toFile(path.join(source, name));
+  }
+
+  const { ingest } = await import('../server/library.js');
+  const ingested = await ingest({
+    absPath: path.join(source, 'DSC0001.JPG'),
+    skipQuality: true,
+    skipAiFilter: true,
+  });
+  assert.ok(ingested?.ok, `测试源图应先入库：${JSON.stringify(ingested)}`);
+
+  const codeDir = path.join(output, '2026-12-15', '46530-W02B0001-X002R9RL6V');
+  const oldNested = path.join(codeDir, '新建文件夹 (15)');
+  fs.mkdirSync(oldNested, { recursive: true });
+  await sharp({ create: { width: 80, height: 80, channels: 3, background: '#000000' } })
+    .jpeg()
+    .toFile(path.join(oldNested, 'OLD.JPG'));
+
+  const handler = handlers.get('/api/barcode/apply');
+  let status = 200;
+  let body = null;
+  const res = {
+    status(code) {
+      status = code;
+      return this;
+    },
+    json(value) {
+      body = value;
+      return this;
+    },
+  };
+  await handler(
+    {
+      body: {
+        dir: path.join(tmp, 'source-flat'),
+        root: output,
+        date: '2026-12-15',
+        importToLibrary: false,
+        cleanStale: true,
+        groups: [
+          {
+            code: '46530-W02B0001-X002R9RL6V',
+            productName: '浴室肥皂分配器',
+            mainSku: '46530',
+            files: ['新建文件夹 (15)/DSC0001.JPG', '新建文件夹 (15)/DSC0002.JPG'],
+          },
+        ],
+      },
+    },
+    res
+  );
+
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.ok(fs.existsSync(path.join(codeDir, 'DSC0001.JPG')), '编码夹下应直接是图片');
+  assert.ok(fs.existsSync(path.join(codeDir, 'DSC0002.JPG')), '编码夹下应直接是图片');
+  assert.ok(!fs.existsSync(path.join(codeDir, '新建文件夹 (15)')), '旧的空来源目录应清掉');
+  assert.ok(!fs.existsSync(path.join(oldNested, 'OLD.JPG')), '旧嵌套文件应被递归移走');
+
+  const srcRow = db
+    .prepare('SELECT tags FROM images WHERE abs_path = ?')
+    .get(path.join(source, 'DSC0001.JPG'));
+  assert.ok(srcRow, '源图已被图库登记');
+  const tags = String(srcRow.tags || '').split(',');
+  assert.ok(tags.includes('浴室肥皂分配器'), `源图缺少品名标签：${srcRow.tags}`);
+  assert.ok(tags.includes('46530-W02B0001-X002R9RL6V'), `源图缺少完整编码标签：${srcRow.tags}`);
+});
+
 test('调整归属：子目录里的图片也能挪到另一个编码夹，重名不覆盖', async () => {
   const from = path.join(tmp, 'move-from', '46240-Y01Y0001-QD08');
   const to = path.join(tmp, 'move-to', '46241-Y01Y0001-QD08');

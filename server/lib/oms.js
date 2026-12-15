@@ -29,6 +29,8 @@ const SHOOT_STATUS_PENDING = '1';
 const PENDING_TTL_MS = 120 * 1000;
 /** 产品名基本不会变，缓存久一点，减少上传时的核对请求 */
 const NAME_TTL_MS = 10 * 60 * 1000;
+/** 发起人属于历史单据信息，缓存更久；批量生成日报时不要逐行打 OMS */
+const OPERATOR_TTL_MS = 30 * 60 * 1000;
 
 /** 规范化 base URL：只允许 http/https，去掉尾部斜杠 */
 export function normalizeBaseUrl(input) {
@@ -150,6 +152,10 @@ class OmsClient {
     this.pendingCache = new Map();
     /** 完整 SKU → 后台产品名 */
     this.nameCache = new Map();
+    /** 完整/主 SKU → 设计单发起人昵称 */
+    this.operatorCache = new Map();
+    /** OMS 用户 ID → 昵称；人员基本不变，进程内长期复用 */
+    this.userNameCache = new Map();
   }
 
   /** 缓存条目太多时丢掉最旧的一半，避免长跑进程里无限增长 */
@@ -587,17 +593,33 @@ class OmsClient {
     return { total: rows.length, rows };
   }
 
+  /**
+   * 设计流程单列表；shootStatus 不传时查全部状态（报表要找已拍摄完成单的发起人）。
+   * @param {string} mainSku
+   * @param {{shootStatus?: string, pageSize?: number}} [options]
+   */
+  async listDesignProcess(mainSku, { shootStatus, pageSize = 50 } = {}) {
+    const sku = String(mainSku || '').trim();
+    if (!sku) return [];
+    const data = { pageNum: 1, pageSize, mainSkuId: sku };
+    if (shootStatus) data.shootStatus = shootStatus;
+    const json = await this.request('/oms-admin/visual/designProcess/list', {
+      method: 'POST',
+      data,
+    });
+    const rows = Array.isArray(json?.rows) ? json.rows : Array.isArray(json?.data?.rows) ? json.data.rows : null;
+    if (!rows) throw new Error('OMS 设计流程接口返回结构异常');
+    return rows;
+  }
+
   /** 旧设计流程接口只补产品名；编码一律以视觉拍摄页为准 */
   async findDesignProductName(mainSku) {
     const sku = String(mainSku || '').trim();
     if (!sku) return '';
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const json = await this.request('/oms-admin/visual/designProcess/list', {
-          method: 'POST',
-          data: { pageNum: 1, pageSize: 50, mainSkuId: sku, shootStatus: SHOOT_STATUS_PENDING },
-        });
-        const row = (Array.isArray(json?.rows) ? json.rows : []).find((r) => r?.productName);
+        const rows = await this.listDesignProcess(sku, { shootStatus: SHOOT_STATUS_PENDING });
+        const row = rows.find((r) => r?.productName);
         if (row?.productName) return String(row.productName);
       } catch {
         /* 产品名只是补充，失败重试一次后放弃 */
@@ -605,6 +627,67 @@ class OmsClient {
       if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
     }
     return '';
+  }
+
+  /** 用户 ID → 昵称（designProcess.createBy 是用户 ID，不是姓名） */
+  async findUserName(userId) {
+    const id = String(userId || '').trim();
+    if (!id) return '';
+    if (this.userNameCache.has(id)) return this.userNameCache.get(id);
+    const json = await this.request(`/oms-admin/system/user/${encodeURIComponent(id)}`);
+    const user = json?.data?.user || json?.user || json?.data || {};
+    const name = String(user.nickName || user.aliasName || user.userName || '').trim();
+    if (name) this.userNameCache.set(id, name);
+    return name;
+  }
+
+  /**
+   * 查 SKU 对应设计单的「发起人」。
+   * 同一主 SKU 可能有多个变体/多次拍摄：优先精确匹配完整 salesSku，
+   * 否则取创建时间最新的一单。查询失败由批量入口降级为空，不挡报表生成。
+   */
+  async findOperatorBySku(skuInput) {
+    const sku = String(skuInput || '').trim();
+    if (!sku) return '';
+    const cacheKey = sku.toUpperCase();
+    const cached = this.operatorCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < OPERATOR_TTL_MS) return cached.value;
+
+    const mainSku = sku.match(/^\d{4,6}/)?.[0] || '';
+    if (!mainSku) return '';
+    const rows = await this.listDesignProcess(mainSku, { pageSize: 100 });
+    const norm = (s) => String(s || '').trim().toUpperCase();
+    const byTimeDesc = (a, b) => String(b?.createTime || '').localeCompare(String(a?.createTime || ''));
+    const exact = rows
+      .filter((r) => norm(r.salesSku || r.systemSku || r.sku) === cacheKey)
+      .sort(byTimeDesc)[0];
+    const row = exact || [...rows].sort(byTimeDesc)[0];
+    const operator = row?.createBy ? await this.findUserName(row.createBy) : '';
+    this.operatorCache.set(cacheKey, { at: Date.now(), value: operator });
+    this.trimCache(this.operatorCache);
+    return operator;
+  }
+
+  /** 批量解析运营发起人：并发 4，单个失败不影响其它行 */
+  async resolveOperators(skus) {
+    const list = [...new Set((Array.isArray(skus) ? skus : []).map((s) => String(s || '').trim()).filter(Boolean))];
+    /** @type {Record<string, string>} */
+    const operators = {};
+    let next = 0;
+    const worker = async () => {
+      for (;;) {
+        const i = next++;
+        if (i >= list.length) return;
+        const sku = list[i];
+        try {
+          operators[sku] = await this.findOperatorBySku(sku);
+        } catch {
+          operators[sku] = '';
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, list.length) }, worker));
+    return operators;
   }
 
   /** 按 5 位主 SKU 查完整编码；产品名从旧接口尽力补，失败不影响编码 */

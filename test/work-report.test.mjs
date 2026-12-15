@@ -108,6 +108,21 @@ test('工作日报：缺品名/平台留空，类别回落默认值', () => {
   assert.equal(rows[1][6], '包装');
 });
 
+test('工作日报：运营列写入 OMS 发起人，缺省仍为空且不影响 SKU 列位置', () => {
+  const buf = buildWorkReport({
+    date: '2026-12-15',
+    rows: [
+      { sku: '46645-W02B0001-X002R9SN9P', name: '迷你零钱袋', operator: '岳园月' },
+      { sku: '46530-W02B0001-X002R9RL6V', name: '浴室肥皂分配器' },
+    ],
+  });
+  const { rows } = readSheet(buf);
+  assert.equal(rows[0][2], '岳园月');
+  assert.equal(rows[0][3], '46645-W02B0001-X002R9SN9P');
+  assert.equal(rows[1][2], '');
+  assert.equal(rows[1][3], '46530-W02B0001-X002R9RL6V');
+});
+
 test('工作日报：所有单元格水平垂直居中', async () => {
   const buf = buildWorkReport({ date: '2026-11-21', rows: [{ sku: 'SKU-A' }, { sku: 'SKU-B' }] });
   const zip = await JSZip.loadAsync(buf);

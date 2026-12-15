@@ -122,13 +122,21 @@ export const omsAPI = {
       timeoutMs: UPLOAD_TIMEOUT_MS,
     }),
 
+  /** 批量查询 SKU 设计单发起人（工作日报运营列） */
+  omsOperators: (skus: string[]) =>
+    request<{ operators: Record<string, string> }>('/api/oms/operators', {
+      method: 'POST',
+      body: JSON.stringify({ skus }),
+      timeoutMs: 60000,
+    }),
+
   /**
    * 生成工作日报 xlsx（POST 返回二进制）。
    * 不走 request()：那里统一按 JSON 解析，这里要拿 Blob 交给下载。
    */
   omsProductReport: async (payload: {
     date: string;
-    rows: { sku: string; name: string; platform: string; category?: string }[];
+    rows: { sku: string; name: string; platform: string; category?: string; operator?: string }[];
   }): Promise<Blob> => {
     const token = await getApiToken();
     const res = await fetch(`${BASE}/api/oms/product/report`, {

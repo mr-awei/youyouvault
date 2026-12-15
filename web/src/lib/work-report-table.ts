@@ -2,10 +2,10 @@
  * 工作日报「复制表格」用的 HTML / TSV 构造。
  *
  * 列结构必须与后端 server/lib/work-report.js 生成的 xlsx 完全一致（13 列，与人工模板逐列对齐）：
- *   A 日期 | B 今日完成工作 | C 运营（空） | D SKU | E 品名 | F 平台 | G 类别 |
+ *   A 日期 | B 今日完成工作 | C 运营 | D SKU | E 品名 | F 平台 | G 类别 |
  *   H 拍摄时长 | I 包装/安装/拆卸 | J 总工作时长 | K 进度 | L 文件夹截图 | M 主管/组长/带教（空）
  *
- * C 列「运营」是模板里就有的空列，不能删也不能填内容；删掉会让 SKU 落到 C 列、整张表左移。
+ * C 列「运营」写 OMS 设计单发起人；查不到时仍保留空单元格，不能删列，否则 SKU 左移。
  * 抽成纯函数 + 单测，避免前端和 xlsx 各改各的。
  */
 
@@ -14,6 +14,7 @@ export interface WorkReportTableRow {
   name?: string;
   platform?: string;
   category?: string;
+  operator?: string;
 }
 
 /** xlsx 也是 13 列（A..M），两边一起改 */
@@ -40,7 +41,7 @@ export function buildWorkReportTable(date: string, rows: WorkReportTableRow[]) {
   const aoa: string[][] = rows.map((r, i) => [
     i === 0 ? date : '',
     i === 0 ? `产品拍摄*${mainCount}` : '',
-    '', // C 运营：空列
+    r.operator ?? '',
     r.sku,
     r.name ?? '',
     r.platform ?? '',
@@ -62,7 +63,7 @@ export function buildWorkReportTable(date: string, rows: WorkReportTableRow[]) {
       cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">${esc(date)}</td>`;
       cells += `<td rowspan="${totalRows}" style="${CELL_STYLE}">${esc(`产品拍摄*${mainCount}`)}</td>`;
     }
-    cells += `<td style="${CELL_STYLE}"></td>`; // C 运营
+    cells += `<td style="${CELL_STYLE}">${esc(r.operator)}</td>`; // C 运营
     cells +=
       `<td style="${CELL_STYLE}">${esc(r.sku)}</td>` +
       `<td style="${CELL_STYLE}">${esc(r.name)}</td>` +

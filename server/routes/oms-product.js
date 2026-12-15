@@ -250,9 +250,24 @@ export function register(app, ctx) {
           name: String(r?.name || '').trim(),
           platform: String(r?.platform || '').trim(),
           category: String(r?.category || '产品/视频拍摄').trim(),
+          operator: String(r?.operator || '').trim(),
         }))
         .filter((r) => r.sku);
       if (!rows.length) return res.status(400).json({ error: '没有可导出的 SKU' });
+
+      // 前端复制表可能尚未批量解析发起人；导出 Excel 时服务端兜底一次。
+      // OMS 不可用/未登录不能挡住工时表，运营列保留为空。
+      const missing = rows.filter((r) => !r.operator).map((r) => r.sku);
+      if (missing.length) {
+        try {
+          const operators = await omsClient.resolveOperators(missing);
+          for (const row of rows) {
+            if (!row.operator) row.operator = operators[row.sku] || '';
+          }
+        } catch {
+          /* 运营列是补充信息，查询失败仍生成报表 */
+        }
+      }
 
       const buf = buildWorkReport({ date, rows });
       res.setHeader(

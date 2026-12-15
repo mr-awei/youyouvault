@@ -55,7 +55,7 @@ DECODE_HINTS.set(DecodeHintType.POSSIBLE_FORMATS, [
  *   - 「送货单」允许中间夹 1~2 个错字（实测「照送甾单」）；
  *   - PO 号里的字母 O 常被读成数字 0（实测「P02612030056」）。
  */
-const LABEL_TEXT_RE = /拍照送货|送.{0,2}单|主\s*SKU|主SKU|中文名称|座位|P[O0]\s*\d{6,}/i;
+const LABEL_TEXT_RE = /拍照送货|送.{0,2}单|主\s*SKU|主SKU|中文名称|座位|P[O0]\s*\d{6,}|(?:^|[\s，,：:])(?:主\s*)?S\s*K\s*[UIJ1|]/i;
 
 /** 黄色占比达到这个比例才算面单（白底产品图实测 < 8%） */
 const YELLOW_MIN_RATIO = 0.08;
@@ -63,8 +63,19 @@ const YELLOW_MIN_RATIO = 0.08;
 /** 黄占比高到这个程度，基本就是整张黄纸面单：可作 OCR 读花时的旁证 */
 const YELLOW_STRONG_RATIO = 0.35;
 
-/** 完整编码（45661-Y01Y0001-QD08）本身就是强标签特征：条码可能拍不到，但编码会印在贴纸上 */
-const FULL_CODE_RE = /\d{4,6}(?:-[A-Z0-9]{2,}){2,}/;
+/** 完整编码（45661-Y01Y0001-QD08）本身就是强标签特征：条码可能拍不到，但编码会印在贴纸上。
+ *  前两段里至少一段含字母，避免把 2026-12-11 这种日期当成编码。 */
+const CODE_BODY = '[A-Z0-9]{2,}';
+const FULL_CODE_RE = new RegExp(`\\d{4,6}-(?=[A-Z0-9]*[A-Z])${CODE_BODY}(?:-${CODE_BODY})+`);
+
+/**
+ * OCR 常把连字符读成中文「一」、长横线、下划线或竖线，两侧还带空格：
+ * 实测 `46530 一 w02B0001-X002R9RL6V`。编码段之间允许最多 4 个这类噪声分隔符。
+ */
+const CODE_SEP = '[\\s\\-_—–－~～|一]{1,6}';
+const FULL_CODE_FUZZY_RE = new RegExp(
+  `\\d{4,6}${CODE_SEP}(?=[A-Z0-9]*[A-Z])${CODE_BODY}(?:${CODE_SEP}${CODE_BODY})+`
+);
 
 /** 4 位年份不是主 SKU：黄色贴纸上的日期会被 OCR 读成独立数字 */
 function isYear(value) {
@@ -106,7 +117,7 @@ export function parseBarcodeText(raw, barcodeText = '') {
   const barcode = toHalfWidth(barcodeText).replace(/\s+/g, '').toUpperCase();
   const barcodeIsPo = /^P[0O]\d{8,}$/.test(barcode);
 
-  const codeRe = /\b\d{4,6}(?:-[A-Z0-9]{2,}){2,}\b/;
+  const strictCodeRe = FULL_CODE_RE;
   // 主 SKU 标签：主/MAIN 可选；SKU 常被认成 SKIJ / 5KU / SK1J
   const skuRe = /(?:主|MAIN)?\s*S\s*K\s*[UIJ1|]\s*[:：]?\s*([0-9][0-9A-Z-]{3,})/;
   // PO 号：字母 O 与数字 0 常混
@@ -114,7 +125,20 @@ export function parseBarcodeText(raw, barcodeText = '') {
   // 独立数字（前后都不是字母/数字）：排除 PO 的长数字串与日期里的两位数字
   const numericRe = /(?<![0-9A-Z])(\d{4,6})(?![0-9A-Z])/g;
 
-  const codeMatch = text.match(codeRe) || compact.match(codeRe);
+  /** 把 OCR 读花的段间分隔符统一回 '-'，得到可用于建夹/查 OMS 的完整编码 */
+  const normalizeCode = (s) =>
+    String(s || '')
+      .toUpperCase()
+      .replace(/[\s\-_—–－~～|一]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^-+|-+$/g, '');
+
+  const codeMatch =
+    text.match(strictCodeRe) ||
+    compact.match(strictCodeRe) ||
+    text.match(FULL_CODE_FUZZY_RE) ||
+    compact.match(FULL_CODE_FUZZY_RE);
+  const fullCode = codeMatch ? normalizeCode(codeMatch[0]) : '';
   const skuMatch = text.match(skuRe) || compact.match(skuRe);
   const poMatch = text.match(poRe) || compact.match(poRe);
   // 年份（2026）不能当成主 SKU，否则会拿日期去后台查
@@ -128,30 +152,34 @@ export function parseBarcodeText(raw, barcodeText = '') {
   const rawLabeled = skuMatch?.[1] || '';
   const labeledSku = /^\d{4,6}$/.test(rawLabeled) || /^\d{4,6}-/.test(rawLabeled) ? rawLabeled : '';
   const fiveDigit = numerics.find((n) => n.length === 5);
+  // 只有「标签后紧跟的是 4 位数字」时才用文本里另一个 5 位数字救 OCR 缺字；
+  // 若紧跟的是完整编码（带 -），不能拿 5 位主 SKU 把它顶替掉。
   const primarySku =
-    fiveDigit && labeledSku && labeledSku.length !== 5 ? fiveDigit : labeledSku || fiveDigit || numerics[0] || '';
+    fiveDigit && /^\d{4}$/.test(labeledSku)
+      ? fiveDigit
+      : labeledSku || fiveDigit || numerics[0] || '';
 
   const candidates = [];
   const add = (v) => {
-    const s = String(v || '').replace(/\s+/g, '').trim();
+    const s = normalizeCode(v);
     if (s && !candidates.includes(s)) candidates.push(s);
   };
   // PO 条码不是产品编码，只做展示，不进候选
   if (barcode && !barcodeIsPo) add(barcode);
-  add(codeMatch?.[0]);
+  add(fullCode);
   add(labeledSku);
   add(primarySku);
   for (const n of numerics.slice(0, 3)) add(n);
   add(poMatch?.[0]);
 
-  const code = (barcode && !barcodeIsPo ? barcode : '') || codeMatch?.[0] || primarySku || '';
+  const code = (barcode && !barcodeIsPo ? barcode : '') || fullCode || primarySku || '';
   return {
     code,
     candidates,
     rawText,
     barcodeText: barcode,
     /** barcode = 一维码内容；full = 完整编码；sku/number = 只有主 SKU，完整编码还需人工补 */
-    codeSource: barcode && !barcodeIsPo ? 'barcode' : codeMatch?.[0] ? 'full' : code ? 'sku' : '',
+    codeSource: barcode && !barcodeIsPo ? 'barcode' : fullCode ? 'full' : code ? 'sku' : '',
   };
 }
 
@@ -288,6 +316,26 @@ export async function listImagesDeep(dir, { skipNestedCodeDirs = false } = {}) {
 /** 递归列图：只认位图后缀，跳过隐藏目录与系统垃圾目录；按相对路径自然排序 */
 export function collectImages(dir) {
   return listImagesDeep(dir);
+}
+
+/**
+ * 一组文件相对扫描根的公共目录前缀（用 / 分段）。
+ * 整组都在同一个「新建文件夹」里时返回该层；文件直接位于根目录或来源目录分叉时返回 ''。
+ * @param {string[]} rels
+ */
+export function commonDirPrefix(rels) {
+  const dirParts = (Array.isArray(rels) ? rels : [])
+    .map((rel) => path.dirname(String(rel)).split(/[\\/]+/).filter(Boolean))
+    .filter((parts) => parts.length);
+  if (!dirParts.length) return '';
+  /** @type {string[]} */
+  const prefix = [];
+  for (let i = 0; ; i++) {
+    const seg = dirParts[0][i];
+    if (seg === undefined || !dirParts.every((parts) => parts[i] === seg)) break;
+    prefix.push(seg);
+  }
+  return prefix.join('/');
 }
 
 /**

@@ -1,6 +1,6 @@
 /**
  * 工作日报「复制表格」的列结构：必须与后端 xlsx（server/lib/work-report.js）一致。
- * C 列「运营」是模板里就有的空列；少一列，粘到 Excel 就会整体左移、合并区错位。
+ * C 列「运营」写 OMS 发起人，缺省为空；少一列，粘到 Excel 就会整体左移、合并区错位。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -36,6 +36,17 @@ test('复制表格：每行都是 13 列，C 运营列为空、SKU 在 D 列', (
   assert.equal(aoa[0][12], '');
   assert.equal(aoa[1][2], '');
   assert.equal(aoa[1][3], 'SKU-B');
+});
+
+test('复制表格：运营列写入发起人且 SKU 仍在 D 列', () => {
+  const { aoa, html } = buildWorkReportTable('2026-12-15', [
+    { ...rows[0], operator: '岳园月' },
+    rows[1],
+  ]);
+  assert.equal(aoa[0][2], '岳园月');
+  assert.equal(aoa[0][3], 'SKU-A');
+  assert.equal(aoa[1][2], '');
+  assert.match(html, /<td[^>]*>岳园月<\/td>/);
 });
 
 test('复制表格：图片上传行写在 SKU 列、类别是「其它」，C/M 为空', () => {
