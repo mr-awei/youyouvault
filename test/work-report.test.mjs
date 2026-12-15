@@ -171,7 +171,7 @@ test('工作日报：所有单元格水平垂直居中', async () => {
   const stylesXml = await zip.file('xl/styles.xml').async('string');
 
   assert.match(stylesXml, /<alignment horizontal="center" vertical="center"\/>/);
-  assert.match(stylesXml, /<left style="thin"><color rgb="FF000000"\/><\/left>/);
+  assert.doesNotMatch(stylesXml, /<border[^>]*>[\s\S]*style="thin"/);
   const a1Style = sheetXml.match(/<c r="A1" s="(\d+)"/)?.[1];
   const c1Style = sheetXml.match(/<c r="C1" s="(\d+)"/)?.[1];
   const l3Style = sheetXml.match(/<c r="L3" s="(\d+)"/)?.[1];

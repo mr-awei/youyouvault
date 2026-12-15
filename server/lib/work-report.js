@@ -22,18 +22,8 @@ import JSZip from 'jszip';
 import { folderShotLayout, REPORT_ROW_HEIGHT_PX } from '../../shared/work-report-layout.mjs';
 
 const COLS = 13;
-/** 全表统一居中（与用户确认的版式一致）：水平 + 垂直都居中 */
+/** 全表统一居中（与用户确认的版式一致）：水平 + 垂直都居中；不额外画黑色边框。 */
 const CENTER = { alignment: { horizontal: 'center', vertical: 'center' } };
-const THIN_BORDER_SIDE = { style: 'thin', color: { rgb: 'FF000000' } };
-const TABLE_CELL_STYLE = {
-  ...CENTER,
-  border: {
-    top: THIN_BORDER_SIDE,
-    right: THIN_BORDER_SIDE,
-    bottom: THIN_BORDER_SIDE,
-    left: THIN_BORDER_SIDE,
-  },
-};
 
 export { folderShotLayout, REPORT_ROW_HEIGHT_PX };
 
@@ -92,11 +82,11 @@ export function buildWorkReport(input) {
   const styleCell = (/** @type {number} */ r, /** @type {number} */ c) => {
     const addr = XLSX.utils.encode_cell({ r, c });
     const cell = /** @type {{ s?: unknown } | undefined} */ (ws[addr]);
-    if (cell) cell.s = TABLE_CELL_STYLE;
-    else ws[addr] = { t: 's', v: '', s: TABLE_CELL_STYLE };
+    if (cell) cell.s = CENTER;
+    else ws[addr] = { t: 's', v: '', s: CENTER };
   };
-  // 边框只画到「图片上传」行；末尾保留的空行不套表格框线。
-  for (let r = 0; r <= uploadRow; r++) {
+  // 所有内容（含合并区里的空单元格）统一水平 + 垂直居中；保留 Excel 默认网格线，不画黑框。
+  for (let r = 0; r < aoa.length; r++) {
     for (let c = 0; c < COLS; c++) styleCell(r, c);
   }
 

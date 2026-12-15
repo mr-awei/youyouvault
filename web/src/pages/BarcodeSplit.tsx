@@ -5206,19 +5206,22 @@ function GroupRow({
 
           {/* 产品名 / 运营同一行：产品名占满剩余空间，运营只留四五个汉字宽度 */}
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'nowrap' }}>
-            <span className="hint" style={{ width: 44, flex: '0 0 44px' }}>
-              {i18n.t('kc6afa029')}
-            </span>
-            <input
-              className="input"
-              style={{ flex: '1 1 auto', minWidth: 0 }}
-              value={edit.productName || ''}
-              onChange={(e) => onChange({ ...edit, productName: e.target.value })}
-              placeholder={i18n.t('kc7b5bb11')}
-            />
+            <div style={{ flex: '8 1 0', minWidth: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="hint" style={{ width: 44, flex: '0 0 44px' }}>
+                {i18n.t('kc6afa029')}
+              </span>
+              <input
+                className="input"
+                style={{ flex: '1 1 auto', minWidth: 0 }}
+                value={edit.productName || ''}
+                onChange={(e) => onChange({ ...edit, productName: e.target.value })}
+                placeholder={i18n.t('kc7b5bb11')}
+              />
+            </div>
             <div
               style={{
-                flex: '0 0 auto',
+                flex: '2 1 0',
+                minWidth: 0,
                 display: 'flex',
                 alignItems: 'center',
                 gap: 6,
@@ -5234,8 +5237,9 @@ function GroupRow({
               <input
                 className="input"
                 style={{
-                  flex: '0 0 104px',
-                  width: 104,
+                  flex: '1 1 auto',
+                  minWidth: 0,
+                  width: '100%',
                   borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))',
                   background: '#fff',
                   fontWeight: 600,
