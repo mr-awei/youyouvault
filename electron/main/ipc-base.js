@@ -81,7 +81,12 @@ export function handleIpc(channel, listener) {
       console.warn('[ipc] 拒绝非本应用页面的调用:', channel, e?.senderFrame?.url || '');
       return null;
     }
-    return listener(e, ...args);
+    try {
+      return await listener(e, ...args);
+    } catch (err) {
+      console.error(`[ipc] ${channel} 处理失败:`, err);
+      throw err;
+    }
   });
 }
 

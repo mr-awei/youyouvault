@@ -1,5 +1,6 @@
 // @ts-check
 import os from 'node:os';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import sharp from 'sharp';
 
 /**
@@ -30,17 +31,21 @@ let timer = null;
 let lastCpu = process.cpuUsage();
 let lastAt = Date.now();
 
-/** @type {{cpuPct:number, sysPct:number, memFreePct:number, cores:number, budget:number, max:number, level:'cool'|'warm'|'hot', at:string}} */
+/** @type {{cpuPct:number, sysPct:number, memFreePct:number, lagMs:number, maxLagMs:number, cores:number, budget:number, max:number, level:'cool'|'warm'|'hot', at:string}} */
 let state = {
   cpuPct: 0,
   sysPct: 0,
   memFreePct: 100,
+  lagMs: 0,
+  maxLagMs: 0,
   cores: 1,
   budget: 2,
   max: 2,
   level: 'cool',
   at: new Date(0).toISOString(),
 };
+
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
 
 /** 上一次采样的系统级 CPU 时间片，用来算整机占用率（os.cpus 只有累计值） */
 let lastSysTimes = os.cpus().map((c) => ({ ...c.times }));
@@ -102,12 +107,15 @@ function sample() {
   const pct = Math.min(100, Math.max(0, ((used.user + used.system) / elapsedUs / coreCount()) * 100));
   const sysPct = systemCpuPct();
   const memFreePct = os.totalmem() > 0 ? (os.freemem() / os.totalmem()) * 100 : 100;
+  const lagMs = loopDelay.mean / 1e6;
+  const maxLagMs = loopDelay.max / 1e6;
+  loopDelay.reset();
   const max = maxBudget();
 
   let budget = state.budget || max;
-  // 降档看「整机」也看「自己」：整机热说明别再加，自己热说明该收了
-  if (sysPct > 72 || pct > 70 || memFreePct < 18) budget = Math.max(1, budget - 1);
-  else if (sysPct < 50 && pct < 45 && memFreePct > 32) budget = Math.min(max, budget + 1);
+  // 同步文件/数据库等待不一定吃满 CPU，但会卡住事件循环；延迟过高时立即降并发。
+  if (sysPct > 72 || pct > 70 || memFreePct < 18 || lagMs > 200) budget = Math.max(1, budget - 1);
+  else if (sysPct < 50 && pct < 45 && memFreePct > 32 && lagMs < 50) budget = Math.min(max, budget + 1);
 
   const level = budget <= 1 ? 'hot' : budget < max ? 'warm' : 'cool';
   const changed = budget !== state.budget;
@@ -115,6 +123,8 @@ function sample() {
     cpuPct: Math.round(pct),
     sysPct: Math.round(sysPct),
     memFreePct: Math.round(memFreePct),
+    lagMs: Math.round(lagMs),
+    maxLagMs: Math.round(maxLagMs),
     cores: coreCount(),
     budget,
     max,
@@ -142,6 +152,8 @@ export function startPerfGuard() {
   lastCpu = process.cpuUsage();
   lastAt = Date.now();
   lastSysTimes = os.cpus().map((c) => ({ ...c.times }));
+  loopDelay.enable();
+  loopDelay.reset();
   timer = setInterval(sample, SAMPLE_MS);
   timer.unref?.();
   return state;
@@ -150,6 +162,7 @@ export function startPerfGuard() {
 export function stopPerfGuard() {
   if (timer) clearInterval(timer);
   timer = null;
+  loopDelay.disable();
 }
 
 /** 给 /api/perf、诊断页用 */
