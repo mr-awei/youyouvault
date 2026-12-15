@@ -3779,7 +3779,7 @@
   "kb667a19b": "{{p0}} (thumbnail is being generated in the background, it will appear shortly)",
   "kb69b12c9": "Saved {{p0}} tags",
   "kb6dd2b0f": "{{p0}} imported on day one",
-  "kb757ec32": "Clean up these {{p0}} records with missing files? The image records will be removed.",
+  "kb757ec32": "Clean up these {{p0}} records with missing files? Records will first try to be relocated by file name; only the ones that cannot be found are removed.",
   "kb8cb189a": "{{p0}} · Featured",
   "kb8d4835a": "Load more tags ({{p0}} left)",
   "kbb0ce5a5": "Cleaned up {{p0}} orphaned thumbnails",
