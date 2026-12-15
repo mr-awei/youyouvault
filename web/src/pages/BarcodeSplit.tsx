@@ -293,6 +293,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     uploadsRef.current = uploads;
   }, [uploads]);
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
+  /** 自动居中裁剪进度：几千张要跑十几分钟，必须分批发请求并显示数字 */
+  const [cropProgress, setCropProgress] = useState<{ done: number; total: number } | null>(null);
   /** 入库进度（SSE barcode-import 推送）：几千张时不让吸底条一直转圈没有数字 */
   const [barcodeImportProgress, setBarcodeImportProgress] = useState<{ done: number; total: number } | null>(null);
   const importIdRef = useRef('');
@@ -1999,18 +2001,44 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     }
     setApplyMode('crop');
     try {
-      const res = await api.barcodeCrop(
-        bad.map((it) => ({ code: it.code, dir: it.dir, files: cropFiles(it) }))
-      );
-      setCropReport(res.items);
+      // 分批发，别一次性把五千张塞进一个请求：单张要到磁盘上改写，
+      // 1400 张就要跑 10 分钟，正好顶到请求超时 —— 用户会看到「请求超时」，
+      // 而服务端其实还在后台继续裁，最坏的情况是「报错但其实改动了一半」。
+      // 每批按张数凑到 400 张就发一次，纯 CPU 上是 1 分钟上下，稳定在超时线以内。
+      const BATCH_FILES = 400;
+      const todo = bad.map((it) => ({ code: it.code, dir: it.dir, files: cropFiles(it) }));
+      const batches: typeof todo[] = [];
+      let cur: typeof todo = [];
+      let curCount = 0;
+      for (const it of todo) {
+        if (cur.length && curCount + it.files.length > BATCH_FILES) {
+          batches.push(cur);
+          cur = [];
+          curCount = 0;
+        }
+        cur.push(it);
+        curCount += it.files.length;
+      }
+      if (cur.length) batches.push(cur);
+      const totalFiles = todo.reduce((n, it) => n + it.files.length, 0);
+      setCropProgress({ done: 0, total: totalFiles });
+      const all: BarcodeCropItemResult[] = [];
+      let doneFiles = 0;
+      for (const batch of batches) {
+        const res = await api.barcodeCrop(batch);
+        all.push(...res.items);
+        doneFiles += res.items.reduce((n, it) => n + it.cropped.length, 0);
+        setCropProgress({ done: doneFiles, total: totalFiles });
+      }
+      setCropReport(all);
       // 记下改写过哪些文件夹：上传时只传这些，不用把 300 个都重传一遍
       markChanged(
-        res.items
+        all
           .filter((it) => it.cropped.length)
           .map((it) => ({ dir: it.dir, code: it.code, files: it.cropped.length }))
       );
-      const cropped = res.items.reduce((n, it) => n + it.cropped.length, 0);
-      const failedItems = res.items.flatMap((it) => it.errors);
+      const cropped = all.reduce((n, it) => n + it.cropped.length, 0);
+      const failedItems = all.flatMap((it) => it.errors);
       // 裁完再核一次，确认真的都是 1:1（读不到尺寸的不算：本来就裁不了）
       const after = await checkRatios();
       const stillBad = (after || []).reduce(
@@ -2030,6 +2058,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       onToast((err as Error).message, 'error');
     } finally {
       setApplyMode(null);
+      setCropProgress(null);
       setStepOverride(null);
     }
   };
@@ -2683,7 +2712,9 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       ? uploadProgress
       : applyMode === 'import'
         ? barcodeImportProgress
-        : null;
+        : applyMode === 'crop'
+          ? cropProgress
+          : null;
   const runPct =
     runProgress && runProgress.total > 0
       ? Math.min(100, Math.round((runProgress.done / runProgress.total) * 100))

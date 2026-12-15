@@ -24,7 +24,7 @@ import {
 } from '../lib/barcode-split.js';
 import { DATA_DIR } from '../config.js';
 import { suggestDateFolder } from '../lib/barcode-naming.js';
-import { applyAdjust, applyRaw, buildLuts, encode, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
+import { applyAdjust, applyRaw, buildLuts, isEmptyAdjust, normalizeAdjust } from '../lib/edit.js';
 import { cropFileInPlace, encodeCrop, snapRectToMcu } from '../lib/lossless-crop.js';
 import { edgeFallback } from '../lib/edge-fallback.js';
 import { previewCacheFile, readPreview, writePreview } from '../preview-cache.js';
@@ -33,6 +33,15 @@ const RASTER = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff
 /** sharp 自带 libheif 只有 AV1 解码，HEVC（iPhone 的 HEIC）必须走 WASM */
 const HEIC_EXT = new Set(['.heic', '.heif']);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** 扩展名 → 编码格式名（HEIC/BMP 由调用方另行落到 jpeg） */
+function formatOfExt(ext) {
+  if (ext === '.png') return 'png';
+  if (ext === '.webp') return 'webp';
+  if (ext === '.avif') return 'avif';
+  if (ext === '.tif' || ext === '.tiff') return 'tiff';
+  return 'jpeg';
+}
 
 /**
  * 输出目录监听。
@@ -378,7 +387,11 @@ async function listSubfolders(dir, { maxDepth = 8 } = {}) {
  */
 async function imageSize(abs) {
   try {
-    const meta = await sharp(abs, { failOn: 'none' }).metadata();
+    // WebP 例外：它的解码器会把文件映射住，读一次之后这个进程既不能改名也不能删除它
+    // （原地裁剪/覆盖会一直 EPERM），所以先读进 Buffer 再量尺寸。
+    const isWebp = path.extname(abs).toLowerCase() === '.webp';
+    const input = isWebp ? await fsp.readFile(abs) : abs;
+    const meta = await sharp(input, { failOn: 'none' }).metadata();
     let width = Number(meta.width || 0);
     let height = Number(meta.height || 0);
     const orientation = Number(meta.orientation || 1);
@@ -504,9 +517,11 @@ async function composeAndReplace(abs, rect, color, masks, tag) {
   const ext = path.extname(abs).toLowerCase();
   const dir = path.dirname(abs);
   const isHeic = HEIC_EXT.has(ext);
+  // 读进内存再解码：WebP 解码期间会占着源文件句柄，原地覆盖时 Windows 不给改名（EPERM）
+  const input = isHeic ? null : await fsp.readFile(abs);
 
   // 先统一解码成 raw：扩图要按像素坐标取「原图与画布的交集」，再编码一次即可
-  const base = isHeic ? await heifSharp(abs) : sharp(abs, { failOn: 'none' }).rotate();
+  const base = isHeic ? await heifSharp(abs) : sharp(input, { failOn: 'none' }).rotate();
   if (!base) throw new Error('HEIC 解码失败，请先把它转成 jpg');
   const raw = await base.raw().toBuffer({ resolveWithObject: true });
   const W = raw.info.width;
@@ -589,7 +604,7 @@ async function composeAndReplace(abs, rect, color, masks, tag) {
   try {
     // 扩图/补色必须重新合成，只能在编码这一档把损失压到最小（q100 + 4:4:4），
     // 同时接住原图的 DPI —— 以前这里固定 92，纯内裁又会掉到 sharp 默认的 80。
-    const density = isHeic ? 0 : Number((await sharp(abs, { failOn: 'none' }).metadata().catch(() => null))?.density) || 0;
+    const density = isHeic ? 0 : Number((await sharp(input, { failOn: 'none' }).metadata().catch(() => null))?.density) || 0;
     const enc = density ? pipeline.withMetadata({ density }) : pipeline;
     if (outExt === '.png') await enc.png({ compressionLevel: 9 }).toFile(tmp);
     else if (outExt === '.webp') await enc.webp({ quality: 100, smartSubsample: false }).toFile(tmp);
@@ -624,33 +639,38 @@ async function adjustAndReplace(abs, params, tag) {
 
   // HEIC 解码器只读不写，导出统一成 jpg（与裁切一致），并删掉原文件
   const heic = HEIC_EXT.has(ext);
-  const src = heic ? await heifSharp(abs) : sharp(abs, { failOn: 'none' }).rotate();
+  // 源头读一次就行：WebP 这类流式解码器编码期间一直占着源文件句柄，
+  // 真要原地覆盖时 Windows 会以 EPERM 拒绝 rename（以前 WebP 白平衡 100% 失败）。
+  const input = heic ? null : await fsp.readFile(abs);
+  const meta = await sharp(input ?? abs, { failOn: 'none' }).metadata();
+  const src = heic ? await heifSharp(abs) : sharp(input, { failOn: 'none' }).rotate();
   if (!src) throw new Error('HEIC 解码失败，请先把它转成 jpg');
   const raw = await src.raw().toBuffer({ resolveWithObject: true });
   applyRaw(raw.data, raw.info.channels, p, buildLuts(p));
-  const pipeline = applyAdjust(
-    sharp(raw.data, {
-      raw: { width: raw.info.width, height: raw.info.height, channels: raw.info.channels },
-    }),
-    p
-  );
-  // 编码格式必须跟扩展名对得上：HEIC/BMP 写不出来，落成 jpg 并改名；
-  // TIFF 要单独走 sharp.tiff，encode() 只认 png/webp/avif/其它=jpeg
-  const kind = heic || ext === '.bmp'
-    ? 'jpeg'
-    : ext === '.png'
-      ? 'png'
-      : ext === '.webp'
-        ? 'webp'
-        : ext === '.avif'
-          ? 'avif'
-          : ext === '.tif' || ext === '.tiff'
-            ? 'tiff'
-            : 'jpeg';
-  const out =
-    kind === 'tiff'
-      ? await pipeline.tiff({ quality: 95 }).toBuffer({ resolveWithObject: true })
-      : await encode(pipeline, kind);
+  const rawOptions = { width: raw.info.width, height: raw.info.height, channels: raw.info.channels };
+  // 清晰度/锐化是空间运算，必须先作用在改过的像素上再盖回原图：
+  // composite 是 sharp 管线的最后一步，挂在 base 上会被整块覆盖掉。
+  let pixels = raw.data;
+  if (p.clarity > 0 || p.sharpen > 0) {
+    pixels = await applyAdjust(sharp(pixels, { raw: rawOptions }), p).raw().toBuffer();
+  }
+  // 关键：从 raw 重建管线会把 EXIF / DPI / ICC 全丢掉（以前的成品 13MB → 3.8MB、
+  // DPI 350 → 72、相机信息整段消失）。所以拿原图当元数据载体，
+  // 只在最后把重算好的像素整块盖上去 —— 元数据原样带走，像素只受编码一次影响。
+  const pipeline = heic
+    ? // HEIC 解码器只读：拿不到可搬的原始元数据，至少要保住 DPI 与「已摆正」的方向标记
+      sharp(pixels, { raw: rawOptions }).withMetadata({ density: meta.density, orientation: 1 })
+    : sharp(input, { failOn: 'none' })
+        .rotate()
+        .composite([{ input: pixels, raw: rawOptions, blend: 'over' }])
+        .withMetadata();
+  // 编码格式必须跟扩展名对得上：HEIC/BMP 写不出来，落成 jpg 并改名
+  const kind = heic || ext === '.bmp' ? 'jpeg' : formatOfExt(ext);
+  // 编码同样走裁剪用的最高档（JPEG q100 + 4:4:4 无色度抽样）：
+  // 调色本身要重写像素，是不可避免的一次重编码，但这一次不能再往下压
+  // （以前 encode() 的 q95 + mozjpeg 会把 13MB 的图压成 3.8MB、4:2:0 抽样，
+  //  白平衡本来就是在调颜色，色度被抽样等于把调色的精度又丢回去）。
+  const out = await encodeCrop(pipeline, kind);
   const renameToJpg = heic || ext === '.bmp';
   if (renameToJpg) {
     const target = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
@@ -1208,6 +1228,7 @@ export function register(app, ctx) {
             if (width === side && height === side) continue;
             // 居中 1:1 是规则框：吸附到 16px 网格（最多挪 15px），
             // 这样几千张图的批量裁剪每张都是无损裁剪，而不是重编码。
+            // 只对 JPEG 有意义：PNG/WebP 没有 DCT 网格，吸附只是白丢几像素。
             const c = snapRectToMcu(
               {
                 left: Math.floor((width - side) / 2),
@@ -1216,7 +1237,8 @@ export function register(app, ctx) {
                 height: side,
               },
               width,
-              height
+              height,
+              formatOfExt(path.extname(abs).toLowerCase())
             );
             const finalName = await cropAndReplace(abs, c.left, c.top, c.width, c.height, cropped.length);
             cropped.push(finalName);

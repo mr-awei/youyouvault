@@ -81,8 +81,11 @@ const SNAP_MIN_SIDE = 256;
  * @param {{left:number,top:number,width:number,height:number}} rect
  * @param {number} W 摆正后的宽
  * @param {number} H 摆正后的高
+ * @param {string} [format] 原图格式；只有 JPEG 有 16px 的 DCT 网格，
+ *   PNG/WebP 之类的吸附换不来无损裁剪，只会白丢几像素，所以直接不吸附。
  */
-export function snapRectToMcu(rect, W, H) {
+export function snapRectToMcu(rect, W, H, format = 'jpeg') {
+  if (format !== 'jpeg') return rect;
   if (W < SNAP_MIN_SIDE || H < SNAP_MIN_SIDE) return rect;
   const floor16 = (v) => Math.floor(v / MCU) * MCU;
   const width = floor16(Math.min(rect.width, W));
@@ -138,7 +141,12 @@ async function tryLosslessJpeg(srcPath, rect, meta) {
  * @returns {Promise<{data:Buffer,width:number,height:number,format:string,lossless:boolean}>}
  */
 export async function cropImageData(srcPath, rect, opts = {}) {
-  const meta = await sharp(srcPath, { failOn: 'none' }).metadata();
+  // WebP 例外：libwebp 的解码器会把源文件映射住，读一次之后这个进程既不能改名也不能删除它
+  // —— 原地裁剪就成了「永远 EPERM」。这类格式先读进 Buffer，后面一律不再碰路径。
+  // 其它格式（JPEG/PNG/AVIF…）读一下就放开，继续走路径，省掉一次整车读。
+  const holdPath = String(path.extname(srcPath)).toLowerCase() === '.webp';
+  const input = holdPath ? await fsp.readFile(srcPath) : srcPath;
+  const meta = await sharp(input, { failOn: 'none' }).metadata();
   const rawW = Number(meta.width || 0);
   const rawH = Number(meta.height || 0);
   if (!rawW || !rawH) throw new Error('无法读取图片尺寸');
@@ -158,7 +166,9 @@ export async function cropImageData(srcPath, rect, opts = {}) {
   const lossless = await tryLosslessJpeg(srcPath, r, meta);
   if (lossless) return lossless;
 
-  const pipeline = sharp(srcPath, { failOn: 'none' }).rotate().extract(r);
+  // 重编码一律从内存里的那份数据出发（WebP 已在上面读成 Buffer）：
+  // 不再让解码器碰源文件，写回时才能正常改名覆盖。
+  const pipeline = sharp(input, { failOn: 'none' }).rotate().extract(r);
   const { data, info } = await encodeCrop(pipeline, format);
   return { data, width: info.width, height: info.height, format, lossless: false };
 }

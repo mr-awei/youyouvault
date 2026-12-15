@@ -972,7 +972,7 @@ async function cropInner(id, row, opts) {
     if (!rect) rect = centerRect(vW, vH, ratio[0], ratio[1]);
     // 规则框吸附到 16px 网格（最多挪 15px）：这样 1:1 / 4:3 这类程序自己定的框
     // 也能走 jpegtran 无损裁剪，不必为了对齐去重编码。
-    rect = snapRectToMcu(rect, vW, vH);
+    rect = snapRectToMcu(rect, vW, vH, format);
   }
 
   // 框等于整图且不改尺寸 → 无实际裁切，直接返回（避免无意义重编码掉质量）。
