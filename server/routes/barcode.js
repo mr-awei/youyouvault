@@ -7,7 +7,9 @@
  */
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 import { db, getActiveLibrary, getLibraryGeneration } from '../db.js';
 import { ensureFolderUnderParent, linkImageToFolder } from '../folders.js';
@@ -662,9 +664,29 @@ function safeChildRel(dir, name) {
   return isInside(dir, abs) && abs !== path.resolve(dir) ? abs : '';
 }
 
+/** 并发数按核数伸缩：24 核用 8 路，8 核用 3 路，避免低配机被拖死 */
+function workerCount(divisor, min, max) {
+  const cores = Math.max(1, os.cpus()?.length || 1);
+  return Math.min(max, Math.max(min, Math.floor(cores / divisor)));
+}
+
+/** 两个文件字节是否完全一致（流式 MD5，不把大图整张读进内存） */
+function sameFileContent(a, b) {
+  const hashOf = (file) =>
+    new Promise((resolve, reject) => {
+      const h = createHash('md5');
+      const s = fs.createReadStream(file);
+      s.on('error', reject);
+      s.on('data', (chunk) => h.update(chunk));
+      s.on('end', () => resolve(h.digest('hex')));
+    });
+  return Promise.all([hashOf(a), hashOf(b)]).then(([ha, hb]) => ha === hb);
+}
+
 /**
  * 找一个不覆盖已有文件的落点。
- * 同名同大小视为「之前已经复制过」，直接跳过；同名不同大小则加 (2)。
+ * 同名且内容完全一致视为「之前已经复制过」，直接跳过；同名但大小或内容不同则加 (2)。
+ * 不能只看大小：不同照片撞名且字节数刚好相同并不罕见，按大小跳过会静默少一张产品图。
  */
 async function resolveDest(folder, src, size) {
   const base = path.parse(src).name;
@@ -674,7 +696,16 @@ async function resolveDest(folder, src, size) {
     const dest = path.join(folder, name);
     try {
       const st = await fsp.stat(dest);
-      if (st.isFile() && st.size === size) return { dest, same: true };
+      if (st.isFile() && st.size === size) {
+        let same = false;
+        try {
+          same = await sameFileContent(src, dest);
+        } catch {
+          same = false;
+        }
+        if (same) return { dest, same: true };
+        continue;
+      }
     } catch {
       return { dest, same: false };
     }
@@ -889,6 +920,40 @@ export function register(app, ctx) {
     }
     while (scanResults.size > 6) scanResults.delete(scanResults.keys().next().value);
   };
+  // apply / import 动辄十分钟以上，前端 10 分钟超时不能等于任务失败：
+  // 按 applyId/importId 留住结果，前端超时后改轮询取回，不用重跑。
+  const longResults = new Map();
+  const longActive = new Set();
+  const rememberLong = (key, payload) => {
+    if (!key) return;
+    longResults.set(key, { ...payload, at: Date.now() });
+    for (const [k, v] of longResults) {
+      if (Date.now() - v.at > SCAN_RESULT_TTL) longResults.delete(k);
+    }
+    while (longResults.size > 8) longResults.delete(longResults.keys().next().value);
+  };
+  const trackLong = (key, res) => {
+    if (!key) return;
+    longActive.add(key);
+    const done = () => longActive.delete(key);
+    res.on('finish', done);
+    res.on('close', done);
+  };
+  const longResultHandler = (kind) => (req, res) => {
+    const id = String(req.query?.id || '').slice(0, 96);
+    if (!id) return res.status(400).json({ error: `缺少 ${kind}Id` });
+    const hit = longResults.get(id);
+    if (hit) {
+      return res.json({
+        done: true,
+        running: longActive.has(id),
+        result: hit.result || null,
+        error: hit.error || '',
+      });
+    }
+    if (longActive.has(id)) return res.json({ done: false, running: true });
+    res.json({ done: true, running: false, error: '任务已中断或失败，请重试' });
+  };
   app.post(
     '/api/barcode/scan',
     asyncRoute(async (req, res) => {
@@ -996,6 +1061,9 @@ export function register(app, ctx) {
     })
   );
 
+  app.get('/api/barcode/apply/result', longResultHandler('apply'));
+  app.get('/api/barcode/import/result', longResultHandler('import'));
+
   /* 按确认后的编码复制产品图 */
   app.post(
     '/api/barcode/apply',
@@ -1015,6 +1083,7 @@ export function register(app, ctx) {
       const importToLibrary = req.body?.importToLibrary === true;
       const cleanStale = req.body?.cleanStale === true;
       const applyId = String(req.body?.applyId || '');
+      trackLong(applyId, res);
       // 4926 张复制要 6 分钟：进度推给前端，避免只剩一个「创建中…」转圈
       const totalToCopy = input.reduce(
         (n, g) => n + (g?.skip ? 0 : Array.isArray(g?.files) ? g.files.length : 0),
@@ -1067,26 +1136,45 @@ export function register(app, ctx) {
       // 用户处理到一半切库时后排的组会直接写进新库（ingest 的跨库守卫失效）。
       const generation = getLibraryGeneration();
 
-      for (let sourceIndex = 0; sourceIndex < input.length; sourceIndex++) {
-        const g = input[sourceIndex];
-        if (g?.skip) continue;
+      // 组间并发 4：逐组串行复制 26GB 要七分多钟，主要时间是盘上 copyFile 的等待；
+      // 同编码的多组共用同一个文件夹，靠 folderLocks 串行，避免同名落点互相踩。
+      const folderLocks = new Map();
+      const runInFolder = (folder, fn) => {
+        const prev = folderLocks.get(folder) || Promise.resolve();
+        const cur = prev.then(fn, fn);
+        folderLocks.set(
+          folder,
+          cur.then(
+            () => {},
+            () => {}
+          )
+        );
+        return cur;
+      };
+      const applyWorkers = workerCount(6, 3, 4);
+      const positions = [];
+      await mapLimit(input, applyWorkers, async (g, sourceIndex) => {
+        if (g?.skip) return;
         const code = safeCodeName(g?.code);
         if (!code) {
-          results.push({
+          positions.push({
             sourceIndex,
-            code: '',
-            folder: '',
-            copied: 0,
-            skipped: 0,
-            errors: [{ file: '', error: '编码为空，已跳过该组' }],
-            imported: 0,
-            importSkipped: 0,
-            importErrors: [],
-            libraryFolderId: null,
-            cleaned: 0,
-            cleanErrors: [],
+            row: {
+              sourceIndex,
+              code: '',
+              folder: '',
+              copied: 0,
+              skipped: 0,
+              errors: [{ file: '', error: '编码为空，已跳过该组' }],
+              imported: 0,
+              importSkipped: 0,
+              importErrors: [],
+              libraryFolderId: null,
+              cleaned: 0,
+              cleanErrors: [],
+            },
           });
-          continue;
+          return;
         }
         // 分类可能是多级（10月/20261009）：逐段清洗后用 / 连接，保留层级
         const sub = String(g.subfolder || '')
@@ -1094,65 +1182,66 @@ export function register(app, ctx) {
           .map(safeCodeName)
           .filter(Boolean)
           .join('/');
-        // 同编码直接落到同一个文件夹：重复的图按「同名同大小」跳过，不同的图并进来
+        // 同编码直接落到同一个文件夹：重复的图跳过，不同的图并进来
         const folderName = code;
         const folderBase = sub ? path.join(dateDir, sub) : dateDir;
         const folder = path.join(folderBase, folderName);
-        await fsp.mkdir(folder, { recursive: true });
-
         let copied = 0;
         let skipped = 0;
         const errors = [];
-        /** 复制到输出目录的最终路径；同名同大小跳过的也算，重复保存时仍要补标签 */
+        /** 复制到输出目录的最终路径；同名同内容跳过的也算，重复保存时仍要补标签 */
         const destFiles = [];
         const list = Array.isArray(g.files) ? g.files : [];
         // 整组共享的来源目录（常见的「新建文件夹」）不进输出层级；真正分叉的子目录保留
         const commonDir = commonDirPrefix(list);
         const groupTags = barcodeTags(g);
-        for (const rel of list) {
-          processed += 1;
-          pushApply();
-          const src = path.resolve(dir, String(rel));
-          if (!isInside(dir, src) || src === dir) {
-            errors.push({ file: String(rel), error: '文件不在源目录内' });
-            continue;
-          }
-          try {
-            const st = await fsp.stat(src);
-            if (!st.isFile()) {
-              errors.push({ file: String(rel), error: '不是文件' });
+        await runInFolder(folder, async () => {
+          await fsp.mkdir(folder, { recursive: true });
+          for (const rel of list) {
+            processed += 1;
+            pushApply();
+            const src = path.resolve(dir, String(rel));
+            if (!isInside(dir, src) || src === dir) {
+              errors.push({ file: String(rel), error: '文件不在源目录内' });
               continue;
             }
-            // 源目录是多级嵌套时保留「公共层之外」的相对子目录，避免不同机位同名文件覆盖；
-            // 但所有文件都在同一个无意义来源夹（新建文件夹）时，编码夹下直接放图片。
-            const relDir = path.dirname(String(rel));
-            const keptDir =
-              relDir && relDir !== '.' && relDir !== '/'
-                ? commonDir
-                  ? path.relative(commonDir, relDir)
-                  : relDir
-                : '';
-            const destDir = keptDir && keptDir !== '.' ? path.join(folder, keptDir) : folder;
-            if (destDir !== folder) await fsp.mkdir(destDir, { recursive: true });
-            const { dest, same } = await resolveDest(destDir, src, st.size);
-            if (same) {
-              skipped++;
-              destFiles.push(dest);
-            } else {
-              await fsp.copyFile(src, dest);
-              copied++;
-              destFiles.push(dest);
-            }
-            // 源图已在图库监听库里：立刻补品名/编码标签，不必等副本入库
             try {
-              tagKnownImage(src, groupTags);
-            } catch (tagErr) {
-              console.warn('[barcode] 源图标签写入失败', rel, tagErr?.message || tagErr);
+              const st = await fsp.stat(src);
+              if (!st.isFile()) {
+                errors.push({ file: String(rel), error: '不是文件' });
+                continue;
+              }
+              // 源目录是多级嵌套时保留「公共层之外」的相对子目录，避免不同机位同名文件覆盖；
+              // 但所有文件都在同一个无意义来源夹（新建文件夹）时，编码夹下直接放图片。
+              const relDir = path.dirname(String(rel));
+              const keptDir =
+                relDir && relDir !== '.' && relDir !== '/'
+                  ? commonDir
+                    ? path.relative(commonDir, relDir)
+                    : relDir
+                  : '';
+              const destDir = keptDir && keptDir !== '.' ? path.join(folder, keptDir) : folder;
+              if (destDir !== folder) await fsp.mkdir(destDir, { recursive: true });
+              const { dest, same } = await resolveDest(destDir, src, st.size);
+              if (same) {
+                skipped++;
+                destFiles.push(dest);
+              } else {
+                await fsp.copyFile(src, dest);
+                copied++;
+                destFiles.push(dest);
+              }
+              // 源图已在图库监听库里：立刻补品名/编码标签，不必等副本入库
+              try {
+                tagKnownImage(src, groupTags);
+              } catch (tagErr) {
+                console.warn('[barcode] 源图标签写入失败', rel, tagErr?.message || tagErr);
+              }
+            } catch (err) {
+              errors.push({ file: String(rel), error: err instanceof Error ? err.message : String(err) });
             }
-          } catch (err) {
-            errors.push({ file: String(rel), error: err instanceof Error ? err.message : String(err) });
           }
-        }
+        });
         totalCopied += copied;
         // 记到合并表：同编码的多个组要等全部复制完再统一清理旧文件
         const slot = folderDest.get(folder) || { destFiles: [], folderBase, folderName, row: null };
@@ -1207,9 +1296,12 @@ export function register(app, ctx) {
           cleaned: 0,
           cleanErrors: [],
         };
-        if (!slot.row) slot.row = row;
-        results.push(row);
-      }
+        // 同编码多组并发时谁先回来不一定：清理统计挂到 sourceIndex 最小的那组，结果不受完成顺序影响
+        if (!slot.row || sourceIndex < slot.row.sourceIndex) slot.row = row;
+        positions.push({ sourceIndex, row });
+      });
+      positions.sort((a, b) => a.sourceIndex - b.sourceIndex);
+      for (const p of positions) results.push(p.row);
 
       // 合并后按文件夹清一次：destFiles 取并集，第一组的图不会被第二组挪走
       if (cleanStale) {
@@ -1225,7 +1317,7 @@ export function register(app, ctx) {
       }
 
       pushApply(true);
-      res.json({
+      const applyPayload = {
         ok: true,
         dateDir,
         totalCopied,
@@ -1234,7 +1326,9 @@ export function register(app, ctx) {
         importSkippedTotal,
         cleanedTotal,
         importedToLibrary: importToLibrary,
-      });
+      };
+      rememberLong(applyId, { result: applyPayload });
+      res.json(applyPayload);
     })
   );
 
@@ -1246,47 +1340,65 @@ export function register(app, ctx) {
       if (!input.length) return res.status(400).json({ error: '没有要检查的文件夹' });
 
       const items = [];
+      // 先把所有文件夹的任务摊平成一条队列再统一并发：一个夹平均只有十几张，
+      // 按夹串行时 16 路并发大部分时间吃不饱；摊平后 238 个夹也能持续压满。
+      const slots = [];
       for (const it of input) {
         const code = String(it?.code || '').trim();
         let dir;
         try {
           dir = assertFolder(it?.dir);
         } catch (err) {
-          items.push({
+          const pos = items.push(null) - 1;
+          items[pos] = {
             code,
             dir: String(it?.dir || ''),
             total: 0,
             notSquare: [],
             errors: [{ file: '', error: err instanceof Error ? err.message : String(err) }],
-          });
+          };
           continue;
         }
 
-        const names =
-          Array.isArray(it?.files) && it.files.length
-            ? it.files.map(String)
-            : await listImageFilesDeep(dir);
-        const notSquare = [];
-        const errors = [];
-        // 并发 6：整棵树动辄几千张，逐张读 EXIF 尺寸会慢到用户以为卡死
-        await mapLimit(names, 6, async (name) => {
-          const abs = safeChildRel(dir, name);
-          if (!abs) {
-            errors.push({ file: String(name), error: '文件名不合法或不是图片' });
-            return;
-          }
-          try {
-            const { width, height } = await imageSize(abs);
-            // 读不到尺寸不能算「通过」：HEIC 以前就是这样被静默放行的，
-            // 到点裁剪才必然失败。归进未通过，让用户在检查这一步就看到。
-            if (!width || !height) notSquare.push({ file: String(name), width: 0, height: 0, unknown: true });
-            else if (width !== height) notSquare.push({ file: String(name), width, height });
-          } catch (err) {
-            errors.push({ file: String(name), error: err instanceof Error ? err.message : String(err) });
-          }
-        });
-        notSquare.sort((a, b) => naturalCompare(a.file, b.file));
-        items.push({ code, dir, total: names.length, notSquare, errors });
+        let names;
+        try {
+          names = Array.isArray(it?.files) && it.files.length ? it.files.map(String) : await listImageFilesDeep(dir);
+        } catch (err) {
+          const pos = items.push(null) - 1;
+          items[pos] = {
+            code,
+            dir,
+            total: 0,
+            notSquare: [],
+            errors: [{ file: '', error: err instanceof Error ? err.message : String(err) }],
+          };
+          continue;
+        }
+        const pos = items.push(null) - 1;
+        const slot = { pos, code, dir, names, notSquare: [], errors: [] };
+        slots.push(slot);
+        items[pos] = { code, dir, total: names.length, notSquare: slot.notSquare, errors: slot.errors };
+      }
+      const tasks = [];
+      for (const slot of slots) {
+        for (const name of slot.names) {
+          const abs = safeChildRel(slot.dir, name);
+          if (!abs) slot.errors.push({ file: String(name), error: '文件名不合法或不是图片' });
+          else tasks.push({ slot, name, abs });
+        }
+      }
+      await mapLimit(tasks, workerCount(1, 8, 16), async ({ slot, name, abs }) => {
+        try {
+          const { width, height } = await imageSize(abs);
+          if (!width || !height) slot.notSquare.push({ file: String(name), width: 0, height: 0, unknown: true });
+          else if (width !== height) slot.notSquare.push({ file: String(name), width, height });
+        } catch (err) {
+          slot.errors.push({ file: String(name), error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+      for (const slot of slots) {
+        slot.notSquare.sort((a, b) => naturalCompare(a.file, b.file));
+        slot.errors.sort((a, b) => naturalCompare(a.file, b.file));
       }
       res.json({ items });
     })
@@ -1300,60 +1412,77 @@ export function register(app, ctx) {
       if (!input.length) return res.status(400).json({ error: '没有要裁剪的文件夹' });
 
       const items = [];
+      // 同样摊平所有文件夹再统一并发 8 路：每张独立临时文件，互不干扰，小夹也不会让并发空转
+      const slots = [];
       for (const it of input) {
         const code = String(it?.code || '').trim();
         let dir;
         try {
           dir = assertFolder(it?.dir);
         } catch (err) {
-          items.push({
+          const pos = items.push(null) - 1;
+          items[pos] = {
             code,
             dir: String(it?.dir || ''),
             cropped: [],
             errors: [{ file: '', error: err instanceof Error ? err.message : String(err) }],
-          });
+          };
           continue;
         }
 
-        const names =
-          Array.isArray(it?.files) && it.files.length
-            ? it.files.map(String)
-            : await listImageFilesDeep(dir);
-        const cropped = [];
-        const errors = [];
-        // 并发 4：整批几千张时逐张串行要跑十几分钟；每张各自读写独立临时文件，互不干扰
-        await mapLimit(names, 4, async (name) => {
-          const abs = safeChildRel(dir, name);
-          if (!abs) {
-            errors.push({ file: String(name), error: '文件名不合法或不是图片' });
+        let names;
+        try {
+          names = Array.isArray(it?.files) && it.files.length ? it.files.map(String) : await listImageFilesDeep(dir);
+        } catch (err) {
+          const pos = items.push(null) - 1;
+          items[pos] = {
+            code,
+            dir,
+            cropped: [],
+            errors: [{ file: '', error: err instanceof Error ? err.message : String(err) }],
+          };
+          continue;
+        }
+        const pos = items.push(null) - 1;
+        const slot = { code, dir, names, cropped: [], errors: [] };
+        slots.push(slot);
+        items[pos] = { code, dir, cropped: slot.cropped, errors: slot.errors };
+      }
+      const tasks = [];
+      for (const slot of slots) {
+        for (const name of slot.names) {
+          const abs = safeChildRel(slot.dir, name);
+          if (!abs) slot.errors.push({ file: String(name), error: '文件名不合法或不是图片' });
+          else tasks.push({ slot, name, abs });
+        }
+      }
+      await mapLimit(tasks, workerCount(3, 4, 8), async ({ slot, name, abs }) => {
+        try {
+          const { width, height } = await imageSize(abs);
+          if (!width || !height) {
+            slot.errors.push({ file: String(name), error: '读不到图片尺寸' });
             return;
           }
-          try {
-            const { width, height } = await imageSize(abs);
-            if (!width || !height) {
-              errors.push({ file: String(name), error: '读不到图片尺寸' });
-              return;
-            }
-            const side = Math.min(width, height);
-            if (width === side && height === side) return;
-            // 居中 1:1 = edit.js 的 centerRect（同一套居中算法，别再各写一遍），
-            // 再吸附到 16px 网格（最多挪 15px），这样几千张图的批量裁剪每张都是无损裁剪，
-            // 而不是重编码。只对 JPEG 有意义：PNG/WebP 没有 DCT 网格，吸附只是白丢几像素。
-            const c = snapRectToMcu(
-              centerRect(width, height, 1, 1),
-              width,
-              height,
-              formatOfExt(path.extname(abs).toLowerCase())
-            );
-            const finalName = await cropAndReplace(abs, c.left, c.top, c.width, c.height, name);
-            cropped.push(finalName);
-          } catch (err) {
-            errors.push({ file: String(name), error: err instanceof Error ? err.message : String(err) });
-          }
-        });
-        cropped.sort(naturalCompare);
-        errors.sort((a, b) => naturalCompare(a.file, b.file));
-        items.push({ code, dir, cropped, errors });
+          const side = Math.min(width, height);
+          if (width === side && height === side) return;
+          // 居中 1:1 = edit.js 的 centerRect（同一套居中算法，别再各写一遍），
+          // 再吸附到 16px 网格（最多挪 15px），这样几千张图的批量裁剪每张都是无损裁剪，
+          // 而不是重编码。只对 JPEG 有意义：PNG/WebP 没有 DCT 网格，吸附只是白丢几像素。
+          const c = snapRectToMcu(
+            centerRect(width, height, 1, 1),
+            width,
+            height,
+            formatOfExt(path.extname(abs).toLowerCase())
+          );
+          const finalName = await cropAndReplace(abs, c.left, c.top, c.width, c.height, name);
+          slot.cropped.push(finalName);
+        } catch (err) {
+          slot.errors.push({ file: String(name), error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+      for (const slot of slots) {
+        slot.cropped.sort(naturalCompare);
+        slot.errors.sort((a, b) => naturalCompare(a.file, b.file));
       }
       res.json({ items });
     })
@@ -1765,6 +1894,7 @@ export function register(app, ctx) {
       // 进度推送：前端按 importId 收「入库 1234/5678」。几千张时不推的话，
       // 界面会长时间停在「正在登记到图库…」，用户只能以为卡死了。
       const importId = String(req.body?.importId || '').slice(0, 64);
+      trackLong(importId, res);
       let lastEmit = 0;
       const emitProgress = (done, total) => {
         if (!importId) return;
@@ -1876,7 +2006,15 @@ export function register(app, ctx) {
       }
       let done = 0;
       emitProgress(0, tasks.length);
-      await mapLimit(tasks, 4, async ({ job, name }) => {
+      // 入库单张要整图解码 + 缩略图 + 主色，按核数把并发从 4 提到最多 8 路
+      let switchedLibrary = false;
+      await mapLimit(tasks, workerCount(3, 3, 8), async ({ job, name }) => {
+        if (switchedLibrary) return;
+        // 长任务中途切库：别把剩下几千张逐张报成「失败」，直接整批中止并明确告知
+        if (getLibraryGeneration() !== generation) {
+          switchedLibrary = true;
+          return;
+        }
         try {
           const r = await importImageToFolder(
             path.join(job.folder, name),
@@ -1897,6 +2035,11 @@ export function register(app, ctx) {
           emitProgress(done, tasks.length);
         }
       });
+      if (switchedLibrary) {
+        const msg = '入库中途切换了图库，本批已中止；已登记的图片保留在原图库，切回后可重新点入库（已存在的会跳过）';
+        rememberLong(importId, { error: msg });
+        return res.status(409).json({ error: msg, code: 'library_switched' });
+      }
 
       for (const job of jobs) {
         if (!job) continue;
@@ -1915,7 +2058,7 @@ export function register(app, ctx) {
       }
       emitProgress(tasks.length, tasks.length);
 
-      res.json({
+      const importPayload = {
         ok: true,
         dateDir,
         importedTotal,
@@ -1928,7 +2071,9 @@ export function register(app, ctx) {
             ? rootSegs
             : rootSegs.concat(dateFolderName)
           : [dateFolderName],
-      });
+      };
+      rememberLong(importId, { result: importPayload });
+      res.json(importPayload);
     })
   );
 

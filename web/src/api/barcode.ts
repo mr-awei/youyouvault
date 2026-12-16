@@ -199,6 +199,19 @@ export const barcodeAPI = {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
 
+  /** apply/import 超过前端 10 分钟超时后轮询服务端结果，避免白跑一遍 */
+  barcodeApplyResult: (id: string) =>
+    request<{ done: boolean; running?: boolean; error?: string; result?: BarcodeApplyResponse | null }>(
+      `/api/barcode/apply/result?id=${encodeURIComponent(id)}`,
+      { timeoutMs: 15000 }
+    ),
+
+  barcodeImportResult: (id: string) =>
+    request<{ done: boolean; running?: boolean; error?: string; result?: BarcodeImportResponse | null }>(
+      `/api/barcode/import/result?id=${encodeURIComponent(id)}`,
+      { timeoutMs: 15000 }
+    ),
+
   /**
    * 重读指定的条码照片：只跑解码 + OCR，不改文件。
    * 核对页里某几张读歪了，用它单独重读，不必整目录重扫。

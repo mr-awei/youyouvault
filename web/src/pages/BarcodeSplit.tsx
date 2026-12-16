@@ -1864,7 +1864,7 @@ const runScan = async () => {
     applyIdRef.current = applyId;
     setApplyProgress({ done: 0, total: 0 });
     try {
-      const result = await api.barcodeApply({
+      const applyPayload = {
         dir: scan.dir,
         root: rootDir.trim(),
         // 日期没填就按今天：后端要求 YYYY-MM-DD，别让用户因为空日期卡在报错上
@@ -1874,7 +1874,24 @@ const runScan = async () => {
         importToLibrary: false,
         cleanStale,
         applyId,
-      });
+      };
+      let result: Awaited<ReturnType<typeof api.barcodeApply>>;
+      try {
+        result = await api.barcodeApply(applyPayload);
+      } catch (err) {
+        // 大目录复制可能超过 10 分钟：请求超时不等于失败，服务端还在跑，改轮询取回结果
+        if ((err as Error).name !== 'TimeoutError') throw err;
+        for (;;) {
+          const st = await api.barcodeApplyResult(applyId);
+          if (st.done) {
+            if (st.error) throw new Error(st.error);
+            if (!st.result) throw new Error('创建文件夹任务已中断，请重试');
+            result = st.result;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
       setApplied(result);
       setStepOverride(null);
       // 文件夹重建后，后面的检查结果全部作废
@@ -2143,11 +2160,22 @@ const runScan = async () => {
       setCropProgress({ done: 0, total: totalFiles });
       const all: BarcodeCropItemResult[] = [];
       let doneFiles = 0;
+      let batchError = '';
       for (const batch of batches) {
-        const res = await api.barcodeCrop(batch);
-        all.push(...res.items);
-        doneFiles += res.items.reduce((n, it) => n + it.cropped.length, 0);
-        setCropProgress({ done: doneFiles, total: totalFiles });
+        try {
+          const res = await api.barcodeCrop(batch);
+          all.push(...res.items);
+          doneFiles += res.items.reduce((n, it) => n + it.cropped.length, 0);
+          setCropProgress({ done: doneFiles, total: totalFiles });
+        } catch (err) {
+          // 单批超时/失败不能把前面已经裁好的成果当没发生：保留已完成记录与进度，明确告知中断位置
+          batchError = (err as Error).message || '请求失败';
+          break;
+        }
+      }
+      if (!all.length && batchError) {
+        onToast(`裁剪中断：${batchError}`, 'error');
+        return;
       }
       setCropReport(all);
       // 记下改写过哪些文件夹：上传时只传这些，不用把 300 个都重传一遍
@@ -2158,21 +2186,33 @@ const runScan = async () => {
       );
       const cropped = all.reduce((n, it) => n + it.cropped.length, 0);
       const failedItems = all.flatMap((it) => it.errors);
-      // 裁完再核一次，确认真的都是 1:1（读不到尺寸的不算：本来就裁不了）
-      const after = await checkRatios();
+      // 裁完再核一次，确认真的都是 1:1（读不到尺寸的不算：本来就裁不了）；复查失败不清掉已完成成果
+      let after: BarcodeRatioItemResult[] | null = null;
+      try {
+        after = await checkRatios();
+      } catch {
+        after = null;
+      }
       const stillBad = (after || []).reduce(
         (n, it) => n + it.notSquare.filter((f) => !f.unknown && f.width > 0 && f.height > 0).length,
         0
       );
-      onToast(
-        failedItems.length || stillBad
-          ? `已裁剪 ${cropped} 张；${failedItems.length} 张写入失败${stillBad ? `，复查仍有 ${stillBad} 张非 1:1` : ''}：${failedItems
-              .slice(0, 3)
-              .map((e) => `${e.file}：${e.error}`)
-              .join('；')}`
-          : `已裁剪 ${cropped} 张，全部为 1:1`,
-        failedItems.length || stillBad ? 'error' : 'info'
-      );
+      if (batchError) {
+        onToast(
+          `已裁剪 ${cropped}/${totalFiles} 张后中断：${batchError}。已完成的部分已保存，重新点裁剪只会处理剩下的非 1:1 图片`,
+          'error'
+        );
+      } else {
+        onToast(
+          failedItems.length || stillBad
+            ? `已裁剪 ${cropped} 张；${failedItems.length} 张写入失败${stillBad ? `，复查仍有 ${stillBad} 张非 1:1` : ''}：${failedItems
+                .slice(0, 3)
+                .map((e) => `${e.file}：${e.error}`)
+                .join('；')}`
+            : `已裁剪 ${cropped} 张，全部为 1:1`,
+          failedItems.length || stillBad ? 'error' : 'info'
+        );
+      }
     } catch (err) {
       onToast((err as Error).message, 'error');
     } finally {
@@ -2467,14 +2507,31 @@ const runScan = async () => {
     setBarcodeImportProgress({ done: 0, total: 0 });
     setApplyMode('import');
     try {
-      const result = await api.barcodeImport({
+      const importPayload = {
         root: importRoot,
         date: date || localToday(),
         dateFolder: importDateFolder || date || localToday(),
         parentFolderId: folderId,
         importId,
         groups,
-      });
+      };
+      let result: Awaited<ReturnType<typeof api.barcodeImport>>;
+      try {
+        result = await api.barcodeImport(importPayload);
+      } catch (err) {
+        // 几千张入库超过 10 分钟很常见：超时后轮询服务端把同一批结果取回，别让用户以为白跑了
+        if ((err as Error).name !== 'TimeoutError') throw err;
+        for (;;) {
+          const st = await api.barcodeImportResult(importId);
+          if (st.done) {
+            if (st.error) throw new Error(st.error);
+            if (!st.result) throw new Error('入库任务已中断，请重试');
+            result = st.result;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
       setImported(result);
       // 现成文件夹模式没有「构图」这条自动路径，清掉 override 会被拉回构图；停在本步点「下一步」
       if (scan) setStepOverride(null);

@@ -613,7 +613,11 @@ function hasLabelishText(text) {
  *   3. 全都不行才解一维码（全分辨率 9 变体，单张好几秒），解出的多半是 PO 号。
  * Windows OCR 不认 EXIF 方向、小图识别率也差，所以先放大重编码再识别。
  */
-export async function readLabelPhoto(abs, lang) {
+export async function readLabelPhoto(abs, lang, isCancelled) {
+  const stopNow = () => {
+    if (isCancelled?.()) throw new ScanCancelledError();
+  };
+  stopNow();
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tuku-barcode-'));
   const base = path.join(tmpDir, 'shot');
   let bestText = '';
@@ -623,9 +627,11 @@ export async function readLabelPhoto(abs, lang) {
     // 连续两个方向都读不出字 = 白底产品图：立刻收工，别再烧 6~10 个 OCR 进程
     let blankAngles = 0;
     for (const angle of [0, 90, 180, 270]) {
+      stopNow();
       /** 这个方向的探针档（第一档）读出来的字 */
       let angleText = '';
       for (const v of OCR_VARIANTS) {
+        stopNow();
         // 兜底档只在还没拿到 5 位主 SKU 时才跑，正常面单少一次 OCR
         if (v.rescue && hasFiveDigitCode(parsedList)) continue;
         // 这个方向的第一档就没字，后面更清晰的档也读不出来，直接跳过
@@ -648,6 +654,7 @@ export async function readLabelPhoto(abs, lang) {
           r = { ok: false, text: '' };
         }
         await fsp.rm(file, { force: true });
+        stopNow();
         if (!r.ok) continue;
         const text = String(r.text || '');
         if (v.probe) angleText = text;
@@ -671,6 +678,7 @@ export async function readLabelPhoto(abs, lang) {
     }
     const ocrBest = pickBestOcrParsed(parsedList);
     if (ocrBest?.code) return ocrBest;
+    stopNow();
     // OCR 没给出编码：最后一招才是解码一维码，把内容并进候选（PO 号只做展示）
     const bc = await decodeBarcodeImage(abs).catch(() => null);
     if (bc?.text) return parseBarcodeText(bestText, bc.text);
@@ -703,7 +711,13 @@ export async function scanDir(dir, { lang = '', onProgress, isCancelled } = {}) 
   let filtered = 0;
   onProgress?.({ phase: 'filter', done: 0, total: files.length });
 
-  await mapLimit(files, 6, async (f, i) => {
+  // 判黄只是缩到 64px 算黄像素占比，24 核只开 6 路会白白空转；按核数放大同时封顶，
+  // 低配机仍保持原并发。OCR 每张要起 PowerShell 进程，核多时提到 8 路，把十几分钟压下来。
+  const cores = Math.max(1, os.cpus()?.length || 1);
+  const filterWorkers = Math.min(12, Math.max(6, Math.floor(cores / 2)));
+  const ocrWorkers = Math.min(8, Math.max(3, Math.floor(cores / 3)));
+
+  await mapLimit(files, filterWorkers, async (f, i) => {
     throwIfCancelled();
     let barcode = false;
     let yellow = 0;
@@ -739,10 +753,10 @@ export async function scanDir(dir, { lang = '', onProgress, isCancelled } = {}) 
   const candidates = entries.filter((e) => e.isBarcode);
   let ocrDone = 0;
   onProgress?.({ phase: 'ocr', done: 0, total: candidates.length });
-  await mapLimit(candidates, 3, async (e) => {
+  await mapLimit(candidates, ocrWorkers, async (e) => {
     throwIfCancelled();
     try {
-      const parsed = await readLabelPhoto(e.abs, lang);
+      const parsed = await readLabelPhoto(e.abs, lang, isCancelled);
       // OCR 常把空格/全角读乱，先归一化再判标签特征
       const normalized = toHalfWidth(parsed.rawText).toUpperCase().replace(/\s+/g, ' ');
       const compactText = normalized.replace(/\s+/g, '');
@@ -778,6 +792,8 @@ export async function scanDir(dir, { lang = '', onProgress, isCancelled } = {}) 
       e.rawText = parsed.rawText;
       e.barcodeText = parsed.barcodeText;
     } catch (err) {
+      // 取消耗尽的 OCR 必须往上抛，不能被当成「这张没读出来」继续扫完整目录
+      if (err instanceof ScanCancelledError) throw err;
       e.ocrError = String(err instanceof Error ? err.message : err);
     } finally {
       ocrDone += 1;
