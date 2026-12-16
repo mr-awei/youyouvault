@@ -133,11 +133,30 @@ export function parseBarcodeText(raw, barcodeText = '') {
       .replace(/-{2,}/g, '-')
       .replace(/^-+|-+$/g, '');
 
-  const codeMatch =
-    text.match(strictCodeRe) ||
-    compact.match(strictCodeRe) ||
-    text.match(FULL_CODE_FUZZY_RE) ||
-    compact.match(FULL_CODE_FUZZY_RE);
+  // 模糊匹配会把标签上的普通词拼进编码：实测「44739 Amazon P2t」→ 44739-AMAZON-P2T、
+  // 「45964 Shopee 26 年」→ 45964-SHOPEE-26、「P02610260280 KU 44124 Ebay」→ 260280-KU-44124-EBAY。
+  // 真是完整编码时，除首段外的每一段都是带数字的料号（W02B0001 / X002R9RL6V / QD08）；
+  // 平台名、KU、日期数字、纯字母后缀都不满足，宁可退回主 SKU 也不能建错文件夹。
+  const isPlausibleFullCode = (s) => {
+    const segs = normalizeCode(s).split('-');
+    return (
+      segs.length >= 3 &&
+      /^\d{4,6}$/.test(segs[0]) &&
+      segs.slice(1).every((seg) => /^[A-Z0-9]{3,}$/.test(seg) && /\d/.test(seg))
+    );
+  };
+  const strictMatch = text.match(strictCodeRe) || compact.match(strictCodeRe);
+  let codeMatch = strictMatch;
+  if (!codeMatch) {
+    const strictGlobal = new RegExp(FULL_CODE_FUZZY_RE.source, 'g');
+    // 只匹配保留空格的原文：compact 会把相邻两列文字粘成一个「料号」（X002R1 LJSF → X002R1LJSF）骗过校验
+    for (const m of text.matchAll(strictGlobal)) {
+      if (isPlausibleFullCode(m[0])) {
+        codeMatch = m;
+        break;
+      }
+    }
+  }
   const fullCode = codeMatch ? normalizeCode(codeMatch[0]) : '';
   const skuMatch = text.match(skuRe) || compact.match(skuRe);
   const poMatch = text.match(poRe) || compact.match(poRe);

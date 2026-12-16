@@ -19,6 +19,13 @@ import { collectImages } from '../lib/barcode-split.js';
 
 const IMAGE_EXT = /\.(jpe?g|png|webp|bmp|tiff?|heic|heif)$/i;
 
+/** 本地日期 YYYY-MM-DD：toISOString 是 UTC，东八区 0~8 点会变成前一天 */
+function localToday() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
 /** 用户输入类错误：按 400 返回，别当成服务端 500 刷错误日志 */
 function userError(message) {
   return Object.assign(new Error(message), { status: 400 });
@@ -285,7 +292,7 @@ export function register(app, ctx) {
   app.post(
     '/api/oms/product/report',
     asyncRoute(async (req, res) => {
-      const date = String(req.body?.date || new Date().toISOString().slice(0, 10)).trim();
+      const date = String(req.body?.date || localToday()).trim();
       const input = Array.isArray(req.body?.rows) ? req.body.rows : [];
       const rows = input
         .map((r) => ({

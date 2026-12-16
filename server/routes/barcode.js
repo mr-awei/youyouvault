@@ -367,6 +367,11 @@ async function imageSize(abs) {
   return { width: 0, height: 0 };
 }
 
+/** 临时文件名后缀：并发处理同一目录时避免同毫秒撞名 */
+function uniqTag(tag) {
+  return `${tag}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 /**
  * 裁剪并原地覆盖。HEIC 单独走一条路：sharp 编不出 HEVC，写回 .heic 必失败，
  * 所以用 WASM 解码后落成同名 .jpg（后续编号/入库/上传都认 jpg）。
@@ -380,7 +385,7 @@ async function cropAndReplace(abs, left, top, width, height, tag) {
     const img = await heifSharp(abs);
     if (!img) throw new Error('HEIC 解码失败，请手动裁剪这张图');
     const out = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
-    const tmp = path.join(dir, `.crop-${Date.now()}-${tag}.jpg`);
+    const tmp = path.join(dir, `.crop-${uniqTag(tag)}.jpg`);
     try {
       // HEIC 只能解码后重新编码，用「视觉无损」档，别在裁切这一步再压一次
       const { data } = await encodeBest(img.extract(rect), 'jpeg');
@@ -562,7 +567,7 @@ async function composeAndReplace(abs, rect, color, masks, tag) {
     .toBuffer();
 
   const outExt = isHeic ? '.jpg' : ext;
-  const tmp = path.join(dir, `.crop-${Date.now()}-${tag}${outExt}`);
+  const tmp = path.join(dir, `.crop-${uniqTag(tag)}${outExt}`);
   const format = isHeic ? 'jpeg' : formatOfExt(outExt);
   const density = isHeic ? 0 : Number(meta?.density) || 0;
   try {
@@ -626,7 +631,7 @@ async function adjustAndReplace(abs, params, tag) {
   const renameToJpg = heic || ext === '.bmp';
   if (renameToJpg) {
     const target = path.join(dir, `${path.basename(abs, path.extname(abs))}.jpg`);
-    const tmp = path.join(dir, `.wb-${Date.now()}-${tag}.jpg`);
+    const tmp = path.join(dir, `.wb-${uniqTag(tag)}.jpg`);
     try {
       await fsp.writeFile(tmp, out.data);
       await fsp.rm(abs, { force: true });
@@ -637,7 +642,7 @@ async function adjustAndReplace(abs, params, tag) {
     }
     return path.basename(target);
   }
-  const tmp = path.join(dir, `.wb-${Date.now()}-${tag}${ext}`);
+  const tmp = path.join(dir, `.wb-${uniqTag(tag)}${ext}`);
   try {
     await fsp.writeFile(tmp, out.data);
     await replaceImage(tmp, abs);
@@ -1009,6 +1014,21 @@ export function register(app, ctx) {
 
       const importToLibrary = req.body?.importToLibrary === true;
       const cleanStale = req.body?.cleanStale === true;
+      const applyId = String(req.body?.applyId || '');
+      // 4926 张复制要 6 分钟：进度推给前端，避免只剩一个「创建中…」转圈
+      const totalToCopy = input.reduce(
+        (n, g) => n + (g?.skip ? 0 : Array.isArray(g?.files) ? g.files.length : 0),
+        0
+      );
+      let processed = 0;
+      let lastApplyPush = 0;
+      const pushApply = (force = false) => {
+        if (!applyId) return;
+        const now = Date.now();
+        if (!force && now - lastApplyPush < 300) return;
+        lastApplyPush = now;
+        sseBroadcast('barcode-apply', { applyId, done: processed, total: totalToCopy });
+      };
       let parentFolderId = null;
       if (importToLibrary && req.body?.parentFolderId != null) {
         const pid = Number(req.body.parentFolderId);
@@ -1090,6 +1110,8 @@ export function register(app, ctx) {
         const commonDir = commonDirPrefix(list);
         const groupTags = barcodeTags(g);
         for (const rel of list) {
+          processed += 1;
+          pushApply();
           const src = path.resolve(dir, String(rel));
           if (!isInside(dir, src) || src === dir) {
             errors.push({ file: String(rel), error: '文件不在源目录内' });
@@ -1202,6 +1224,7 @@ export function register(app, ctx) {
         }
       }
 
+      pushApply(true);
       res.json({
         ok: true,
         dateDir,
@@ -1298,20 +1321,21 @@ export function register(app, ctx) {
             : await listImageFilesDeep(dir);
         const cropped = [];
         const errors = [];
-        for (const name of names) {
+        // 并发 4：整批几千张时逐张串行要跑十几分钟；每张各自读写独立临时文件，互不干扰
+        await mapLimit(names, 4, async (name) => {
           const abs = safeChildRel(dir, name);
           if (!abs) {
             errors.push({ file: String(name), error: '文件名不合法或不是图片' });
-            continue;
+            return;
           }
           try {
             const { width, height } = await imageSize(abs);
             if (!width || !height) {
               errors.push({ file: String(name), error: '读不到图片尺寸' });
-              continue;
+              return;
             }
             const side = Math.min(width, height);
-            if (width === side && height === side) continue;
+            if (width === side && height === side) return;
             // 居中 1:1 = edit.js 的 centerRect（同一套居中算法，别再各写一遍），
             // 再吸附到 16px 网格（最多挪 15px），这样几千张图的批量裁剪每张都是无损裁剪，
             // 而不是重编码。只对 JPEG 有意义：PNG/WebP 没有 DCT 网格，吸附只是白丢几像素。
@@ -1321,12 +1345,14 @@ export function register(app, ctx) {
               height,
               formatOfExt(path.extname(abs).toLowerCase())
             );
-            const finalName = await cropAndReplace(abs, c.left, c.top, c.width, c.height, cropped.length);
+            const finalName = await cropAndReplace(abs, c.left, c.top, c.width, c.height, name);
             cropped.push(finalName);
           } catch (err) {
             errors.push({ file: String(name), error: err instanceof Error ? err.message : String(err) });
           }
-        }
+        });
+        cropped.sort(naturalCompare);
+        errors.sort((a, b) => naturalCompare(a.file, b.file));
         items.push({ code, dir, cropped, errors });
       }
       res.json({ items });
@@ -1562,7 +1588,19 @@ export function register(app, ctx) {
           if (!st.isFile()) throw new Error('不是文件');
           // 目标同名时加 (2)，绝不覆盖已有图片；子目录里的图落到目标夹根，后续编号会统一摊平
           const { dest } = await resolveDest(to, srcPath, st.size);
-          await fsp.rename(srcPath, dest);
+          try {
+            await fsp.rename(srcPath, dest);
+          } catch (renameErr) {
+            // 跨盘移动 rename 会报 EXDEV：退回「复制 + 删源」，仍不加压缩/不改文件
+            if (/** @type {any} */ (renameErr)?.code !== 'EXDEV') throw renameErr;
+            await fsp.copyFile(srcPath, dest);
+            try {
+              await fsp.unlink(srcPath);
+            } catch (unlinkErr) {
+              await fsp.rm(dest, { force: true }).catch(() => {});
+              throw unlinkErr;
+            }
+          }
           moved.push(path.basename(dest));
         } catch (err) {
           errors.push({ file: rel, error: err instanceof Error ? err.message : String(err) });

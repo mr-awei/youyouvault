@@ -97,7 +97,11 @@ async function tryLosslessJpeg(srcPath, rect, meta) {
   if (!alignedForMcu(rect)) return null;
   if (!fs.existsSync(jpegtran)) return null;
 
-  const tmp = path.join(os.tmpdir(), `tuku-crop-${process.pid}-${Date.now()}.jpg`);
+  // 并发裁剪时仅靠 pid+毫秒会撞名：同毫秒的多张图会互相覆盖/删掉对方临时文件
+  const tmp = path.join(
+    os.tmpdir(),
+    `tuku-crop-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.jpg`
+  );
   try {
     await runJpegtran([
       '-crop',
@@ -173,7 +177,7 @@ export async function cropFileInPlace(srcPath, rect, opts = {}) {
   const ext = path.extname(srcPath) || '.jpg';
   const tmp = path.join(
     path.dirname(srcPath),
-    `.crop-${Date.now()}-${opts.tag ?? 0}${ext}`
+    `.crop-${Date.now()}-${opts.tag ?? 0}-${Math.random().toString(36).slice(2, 8)}${ext}`
   );
   try {
     await fsp.writeFile(tmp, out.data);

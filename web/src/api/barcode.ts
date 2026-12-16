@@ -190,6 +190,8 @@ export const barcodeAPI = {
     parentFolderId?: number | null;
     /** 重跑时把同名编码文件夹里不属于本次分组的旧文件移到 .stale */
     cleanStale?: boolean;
+    /** 进度标识：服务端通过 SSE barcode-apply 推送复制进度 */
+    applyId?: string;
   }) =>
     request<BarcodeApplyResponse>('/api/barcode/apply', {
       method: 'POST',

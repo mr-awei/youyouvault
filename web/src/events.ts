@@ -5,6 +5,7 @@
  *  - library：发生写操作（图片/设置/清单/回收站等变更）
  *  - barcode：条码页的输出目录被外部改动（资源管理器里改名/删图）
  *  - barcode-import：条码入库进度 { importId, done, total }
+ *  - barcode-apply：条码创建文件夹/复制图片进度 { applyId, done, total }
  *  - folders：后台（导入 / 入库）自动建夹删夹，左侧文件夹树要重拉
  * 全部页面共用一条连接（引用计数），组件卸载时退订即可。
  */
@@ -82,7 +83,7 @@ async function ensure(): Promise<void> {
  * handler 是同步入队的，退订没有理由异步化。
  */
 export function subscribeEvents(
-  type: 'job' | 'library' | 'hello' | 'canvas' | 'barcode' | 'barcode-scan' | 'folders' | 'barcode-import',
+  type: 'job' | 'library' | 'hello' | 'canvas' | 'barcode' | 'barcode-scan' | 'folders' | 'barcode-import' | 'barcode-apply',
   fn: Handler
 ): () => void {
   let set = handlersByType.get(type);

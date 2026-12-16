@@ -585,7 +585,9 @@ async function rotateImageInner(id, dir = 'cw') {
 
   if (!data) {
     // 需要重采样（含带方向标记、PNG/WebP/AVIF）：统一成品编码器，q100 + 保 EXIF/DPI
-    const r = await encodeBest(sharp(src || row.abs_path, { failOn: 'none' }).rotate(angle), format, {
+    // 先按 EXIF 摆正（无参 rotate）再套用户点的旋转；以前直接 rotate(angle) 不读方向，
+    // 手机竖拍图（Orientation 5~8）会被截断方向后本体歪 90°。
+    const r = await encodeBest(sharp(src || row.abs_path, { failOn: 'none' }).rotate().rotate(angle), format, {
       density: meta.density,
       exifFrom: src,
     });

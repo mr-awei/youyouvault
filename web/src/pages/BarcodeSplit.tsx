@@ -300,6 +300,9 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   /** 入库进度（SSE barcode-import 推送）：几千张时不让吸底条一直转圈没有数字 */
   const [barcodeImportProgress, setBarcodeImportProgress] = useState<{ done: number; total: number } | null>(null);
   const importIdRef = useRef('');
+  /** 创建文件夹 / 复制图片进度（SSE barcode-apply 推送）：几千张要复制好几分钟 */
+  const [applyProgress, setApplyProgress] = useState<{ done: number; total: number } | null>(null);
+  const applyIdRef = useRef('');
   const [oms, setOms] = useState<OmsStatus | null>(null);
   const [omsQuerying, setOmsQuerying] = useState(false);
   /** 日期文件夹名：默认跟 date 一致，会从输出根目录的同级目录学习命名格式 */
@@ -476,6 +479,16 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
         total: Number(p.total) || 0,
         elapsedMs: Number(p.elapsedMs) || 0,
       });
+    });
+    return off;
+  }, []);
+
+  // 创建文件夹（复制）进度：几千张要复制几分钟
+  useEffect(() => {
+    const off = subscribeEvents('barcode-apply', (d) => {
+      const p = d as { applyId?: string; done?: number; total?: number };
+      if (!p?.applyId || p.applyId !== applyIdRef.current) return;
+      setApplyProgress({ done: Number(p.done) || 0, total: Number(p.total) || 0 });
     });
     return off;
   }, []);
@@ -1230,32 +1243,22 @@ const runScan = async () => {
       onToast(i18n.t('k9dca789e'), 'error');
       return;
     }
+    // 已经扫描/建过夹：重扫会替换分组和全部下游结果，先确认；
+    // 并且在新扫描真正返回之前不动旧状态——扫描失败/被取消时，之前整理的进度原样保留。
+    if (scan || applied || manualDir) {
+      const ok = await confirmDialog('重新扫描会替换当前分组和后续步骤？', {
+        detail: '已确认的编码/产品名、构图/编号/入库等结果会被新扫描覆盖；磁盘上已生成的文件夹不会删除。',
+      });
+      if (!ok) return;
+    }
     const scanId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     scanIdRef.current = scanId;
     scanImagesRef.current = 0;
     // 新一批分组：上一批飞行中的 OMS / 重读结果一律作废
     groupsRevRef.current += 1;
-    // 换源目录后清空旧的日期文件夹学习值；拍摄日期仍保留用户当前选择，不按 EXIF 静默覆盖。
-    if (srcDir.trim() !== lastScanDirRef.current) {
-      lastScanDirRef.current = srcDir.trim();
-      dateFolderTouchedRef.current = false;
-      setDateFolder('');
-    }
     setScanning(true);
     setScanProgress({ phase: 'start', done: 0, total: 0, elapsedMs: 0 });
     setCancelling(false);
-    // 上一轮结果先清掉，避免重扫时还显示旧分组
-    setScan(null);
-    setEdits([]);
-    setApplied(null);
-    setBuiltGroups({});
-    // 重新扫描后下游全部作废，避免拿旧文件夹/旧编号继续走
-    resetDownstream();
-    setStepOverride(null);
-    setSelectedFiles([]);
-    setManualDir('');
-    setManualFolders([]);
-    setManualNames({});
     try {
       let result: Awaited<ReturnType<typeof api.barcodeScan>>;
       try {
@@ -1267,6 +1270,20 @@ const runScan = async () => {
         onToast(i18n.t('kd6a2f1f0'), 'info');
         result = await waitScanResult(scanId);
       }
+      // 新扫描成功才清旧结果（失败/取消在上面 catch 里不会走到这里，旧进度保持不动）
+      if (srcDir.trim() !== lastScanDirRef.current) {
+        lastScanDirRef.current = srcDir.trim();
+        dateFolderTouchedRef.current = false;
+        setDateFolder('');
+      }
+      setApplied(null);
+      setBuiltGroups({});
+      resetDownstream();
+      setStepOverride(null);
+      setSelectedFiles([]);
+      setManualDir('');
+      setManualFolders([]);
+      setManualNames({});
       setScan(result);
       setEdits(
         result.groups.map((g) => ({
@@ -1843,6 +1860,9 @@ const runScan = async () => {
       if (!ok) return;
     }
     setApplyMode('copy');
+    const applyId = `apply-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    applyIdRef.current = applyId;
+    setApplyProgress({ done: 0, total: 0 });
     try {
       const result = await api.barcodeApply({
         dir: scan.dir,
@@ -1853,6 +1873,7 @@ const runScan = async () => {
         groups,
         importToLibrary: false,
         cleanStale,
+        applyId,
       });
       setApplied(result);
       setStepOverride(null);
@@ -1905,6 +1926,8 @@ const runScan = async () => {
     } catch (err) {
       onToast((err as Error).message, 'error');
     } finally {
+      applyIdRef.current = '';
+      setApplyProgress(null);
       setApplyMode(null);
     }
   };
@@ -2095,10 +2118,18 @@ const runScan = async () => {
       // 每批按张数凑到 400 张就发一次，纯 CPU 上是 1 分钟上下，稳定在超时线以内。
       const BATCH_FILES = 400;
       const todo = bad.map((it) => ({ code: it.code, dir: it.dir, files: cropFiles(it) }));
+      // 单个产品夹也可能超过 400 张：先按张数把每个夹子切片，否则「空批直接放整夹」
+      // 会把 500 多张塞进一个请求，顶到超时线却没有任何进度反馈。
+      const chunks: typeof todo = [];
+      for (const it of todo) {
+        for (let i = 0; i < it.files.length; i += BATCH_FILES) {
+          chunks.push({ ...it, files: it.files.slice(i, i + BATCH_FILES) });
+        }
+      }
       const batches: typeof todo[] = [];
       let cur: typeof todo = [];
       let curCount = 0;
-      for (const it of todo) {
+      for (const it of chunks) {
         if (cur.length && curCount + it.files.length > BATCH_FILES) {
           batches.push(cur);
           cur = [];
@@ -2809,7 +2840,9 @@ const runScan = async () => {
         ? barcodeImportProgress
         : applyMode === 'crop'
           ? cropProgress
-          : null;
+          : applyMode === 'copy'
+            ? applyProgress
+            : null;
   const runPct =
     runProgress && runProgress.total > 0
       ? Math.min(100, Math.round((runProgress.done / runProgress.total) * 100))

@@ -77,6 +77,22 @@ function unchangedResult(row) {
   return { ...toDTO(row), noop: true };
 }
 
+/** 摆正后的显示尺寸：EXIF Orientation 5~8 的图，宽高与原始像素相反 */
+function displayDims(meta, row) {
+  const w = Number(meta?.width) || Number(row?.width) || 0;
+  const h = Number(meta?.height) || Number(row?.height) || 0;
+  const o = Number(meta?.orientation || 1);
+  return o >= 5 && o <= 8 ? { w: h, h: w } : { w, h };
+}
+
+/** 带方向标记的图先摆正成无 EXIF 的 PNG，交给只认像素的模型/管线 */
+async function uprightSource(row, meta, tag) {
+  if (Number(meta?.orientation || 1) <= 1) return '';
+  const out = `${row.abs_path}.upright-${tag}.png`;
+  await sharp(row.abs_path, { failOn: 'none' }).rotate().png().toFile(out);
+  return out;
+}
+
 /** 标准预设：键 -> 目标分辨率（宽 × 高）。低于该尺寸的图片视为「待增强」 */
 export const ENHANCE_STANDARDS = {
   '480p': { width: 854, height: 480, label: '480P（854×480）' },
@@ -228,8 +244,7 @@ async function enhanceImageCore(id, modelId, opts = {}) {
 
   const meta = await sharp(row.abs_path, { failOn: 'none' }).metadata();
   const format = meta.format || 'jpeg';
-  const curW = meta.width || row.width;
-  const curH = meta.height || row.height;
+  const { w: curW, h: curH } = displayDims(meta, row);
 
   const model =
     ENHANCE_MODELS.find((m) => m.id === modelId && m.engine === 'resample') ||
@@ -272,7 +287,7 @@ async function enhanceImageCore(id, modelId, opts = {}) {
   for (let i = 0; i < stages.length; i += 1) {
     const s = stages[i];
     const last = i === stages.length - 1;
-    let pipeline = sharp(source, { failOn: 'none' }).resize(s.width, s.height, { kernel });
+    let pipeline = sharp(source, { failOn: 'none' }).rotate().resize(s.width, s.height, { kernel });
     if (last) {
       // 锐化只做最后一轮：中间轮锐化会被下一轮重采样放大成光晕
       if (model.sharpen) pipeline = pipeline.sharpen({ sigma: model.sharpen, m1: 0.5, m2: 0.2 });
@@ -304,8 +319,7 @@ async function enhanceImageCore(id, modelId, opts = {}) {
 async function enhanceImageOnnxSr(id, row, target, model, onProgress, tuning = {}) {
   const meta = await sharp(row.abs_path, { failOn: 'none' }).metadata();
   const format = meta.format || 'jpeg';
-  const curW = meta.width || row.width;
-  const curH = meta.height || row.height;
+  const { w: curW, h: curH } = displayDims(meta, row);
   const needed = Math.max(target.width / (curW || 1), target.height / (curH || 1));
   if (needed <= 1.001) return unchangedResult(row);
   assertTargetFeasible(Math.round(curW * needed), Math.round(curH * needed));
@@ -334,6 +348,7 @@ async function enhanceImageOnnxSr(id, row, target, model, onProgress, tuning = {
     if (tuning.brighten && Math.abs(Number(tuning.brighten) - 1) > 0.01) {
       const out = `${row.abs_path}.onnxsr-pre.png`;
       await sharp(row.abs_path, { failOn: 'none' })
+        .rotate()
         .modulate({ brightness: Number(tuning.brighten) })
         .png()
         .toFile(out);
@@ -342,7 +357,7 @@ async function enhanceImageOnnxSr(id, row, target, model, onProgress, tuning = {
     }
     if (tuning.denoise) {
       const out = `${row.abs_path}.onnxsr-denoise.png`;
-      await sharp(source, { failOn: 'none' }).median(1).png().toFile(out);
+      await sharp(source, { failOn: 'none' }).rotate().median(1).png().toFile(out);
       pre.push(out);
       source = out;
     }
@@ -404,8 +419,7 @@ async function enhanceImageTransformer(id, row, target, modelId, onProgress) {
   if (!model) throw new Error('未指定 Transformer 超分模型');
   const meta = await sharp(row.abs_path, { failOn: 'none' }).metadata();
   const format = meta.format || 'jpeg';
-  const curW = meta.width || row.width;
-  const curH = meta.height || row.height;
+  const { w: curW, h: curH } = displayDims(meta, row);
 
   const needed = Math.max(target.width / (curW || 1), target.height / (curH || 1));
   if (needed <= 1.001) return unchangedResult(row);
@@ -415,8 +429,16 @@ async function enhanceImageTransformer(id, row, target, modelId, onProgress) {
   );
 
   const tmpOut = `${row.abs_path}.sr-out.png`;
+  let upright = '';
   try {
-    const { width, height } = await runSr({ repo: model.repo, inputPath: row.abs_path, outputPath: tmpOut, onProgress });
+    // 外部超分脚本只认像素：带 Orientation 的原图必须先摆正，否则成品会被当成 direction=1 歪着写回
+    upright = await uprightSource(row, meta, 'sr');
+    const { width, height } = await runSr({
+      repo: model.repo,
+      inputPath: upright || row.abs_path,
+      outputPath: tmpOut,
+      onProgress,
+    });
     const f = Math.max(target.width / width, target.height / height);
     let pipeline = sharp(tmpOut, { failOn: 'none' });
     if (Math.abs(f - 1) > 0.01) {
@@ -432,10 +454,12 @@ async function enhanceImageTransformer(id, row, target, modelId, onProgress) {
     return await writeEnhancedBuffer(id, row, data, info);
   } finally {
     // 清理失败只记日志：掩盖掉真正的超分错误会让问题完全没法排查
-    try {
-      await removeFileRetry(tmpOut);
-    } catch (err) {
-      console.warn('[enhance] 清理临时文件失败：', err?.message || err);
+    for (const t of [tmpOut, upright].filter(Boolean)) {
+      try {
+        await removeFileRetry(t);
+      } catch (err) {
+        console.warn('[enhance] 清理临时文件失败：', err?.message || err);
+      }
     }
   }
 }
@@ -484,8 +508,7 @@ async function enhanceImageAi(id, row, target, modelId, onProgress) {
   const spec = parseAiModel(modelId);
   const meta = await sharp(row.abs_path, { failOn: 'none' }).metadata();
   const format = meta.format || 'jpeg';
-  const curW = meta.width || row.width;
-  const curH = meta.height || row.height;
+  const { w: curW, h: curH } = displayDims(meta, row);
 
   const needed = Math.max(target.width / (curW || 1), target.height / (curH || 1));
   if (needed <= 1.001) return unchangedResult(row);
@@ -497,7 +520,10 @@ async function enhanceImageAi(id, row, target, modelId, onProgress) {
 
   const tmps = [];
   try {
-    let inputPath = row.abs_path;
+    // 外部放大模型只吃像素：先摆正成 PNG，避免 Orientation 被丢掉/方向写反
+    const upright = await uprightSource(row, meta, 'ai');
+    if (upright) tmps.push(upright);
+    let inputPath = upright || row.abs_path;
     let stageW = curW;
     let stageH = curH;
 

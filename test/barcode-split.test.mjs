@@ -43,6 +43,23 @@ test('parseBarcodeText：OCR 把连字符读成中文「一」且两侧有空格
 test('parseBarcodeText：日期与英文品名不会被模糊编码误拼成完整 SKU', () => {
   assert.equal(parseBarcodeText('主SKU：45661\nEbay 套').code, '45661');
   assert.equal(parseBarcodeText('日期 2026-12-11 46530').code, '46530');
+  // 2026-12-16 真实素材实测到的 OCR 文本：平台名/日期/PO 号尾巴不能被拼成完整编码
+  assert.equal(
+    parseBarcodeText('拍照送货单主 SKU 26 年 1 0 月 29 日 P02609080145 44739 Amazon P2t 一 2 一套').code,
+    '44739'
+  );
+  assert.equal(
+    parseBarcodeText('拍照送货单主 SKU P02610290073 45964 Shopee 26 年 11 03 日套配').code,
+    '45964'
+  );
+  assert.equal(
+    parseBarcodeText('是照这 26 年 11 21 日 P02610260280 KU 44124 Ebay 套').code,
+    '44124'
+  );
+  assert.equal(
+    parseBarcodeText('照送甾 25 年 12 扁 09H P02612030056 2SKU 46928 Ebay 套配').code,
+    '46928'
+  );
 });
 
 test('commonDirPrefix：整组共享的「新建文件夹」可剥除，来源分叉时保留差异层', () => {

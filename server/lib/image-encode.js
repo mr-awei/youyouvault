@@ -211,7 +211,12 @@ export function encodePreview(pipeline, format = 'jpeg', quality = 82) {
  */
 export async function encodeForExport(pipeline, format, opts = {}) {
   const q = Math.min(100, Math.max(40, Math.round(Number(opts.quality) || 100)));
-  const meta = opts.density ? { density: Math.round(opts.density) } : {};
+  // 导出管线的调用方都先 .rotate() 摆正了像素：方向必须归 1，
+  // 否则带 Orientation=6/8 的原图导出后会被看图软件按旧标记再转 90°。
+  const meta = {
+    orientation: 1,
+    ...(opts.density ? { density: Math.round(opts.density) } : {}),
+  };
   let p = pipeline.withMetadata(meta);
   if (format === 'png') p = p.png({ compressionLevel: 9 });
   else if (format === 'webp') p = p.webp({ quality: q });
