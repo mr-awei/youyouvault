@@ -363,20 +363,24 @@ export class ServerHost extends EventEmitter {
     } catch {
       /* 通道已断 */
     }
-    // 给它 3s 优雅收尾（关库/停服务），超时强杀
+    // 给它 3s 优雅收尾（关库/停服务），超时强杀，再等最多 2s 确认进程真退出：
+    // 更新安装紧接着要覆盖 asar，taskkill 还没跑完就继续会撞文件占用
     await new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this._killChild();
-        resolve();
-      }, 3000);
-      child.once('exit', () => {
+      let forceTimer = null;
+      const done = () => {
         clearTimeout(timer);
+        if (forceTimer) clearTimeout(forceTimer);
         this.child = null;
         // 只有确认进程真的退出了才删 PID 记录：超时强杀还留着它，
         // 下次启动才能继续回收（这正是主进程被强杀场景的兜底）
         removePidRecord(process.env.TUKU_USER_DATA || '');
         resolve();
-      });
+      };
+      const timer = setTimeout(() => {
+        this._killChild();
+        forceTimer = setTimeout(done, 2000);
+      }, 3000);
+      child.once('exit', done);
     });
   }
 }

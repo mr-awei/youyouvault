@@ -17,7 +17,7 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const OUT = path.join(ROOT, 'electron', 'integrity-manifest.json');
 
 /** 只收运行时会读的文件：源码目录里的 md / 测试 / 日志不算（也不该因为它们报错） */
-const SKIP_EXT = new Set(['.md', '.map', '.log', '.ts', '.tsbuildinfo']);
+const SKIP_EXT = new Set(['.md', '.map', '.log', '.ts', '.mts', '.tsbuildinfo']);
 
 function walk(dir, base, out) {
   let entries;
@@ -46,6 +46,7 @@ function sha256(buf) {
 
 const files = [];
 walk(path.join(ROOT, 'server'), ROOT, files);
+walk(path.join(ROOT, 'shared'), ROOT, files);
 walk(path.join(ROOT, 'dist', 'web'), path.join(ROOT, 'dist'), files); // dist/web/x → web/x
 
 const entries = [];
@@ -68,7 +69,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
 const manifest = {
   version: String(pkg.version || ''),
   generatedAt: new Date().toISOString(),
-  note: 'server/** 与 dist/web/**（映射为 web/**）的 sha256；由 scripts/gen-integrity.mjs 生成',
+  note: 'server/**、shared/** 与 dist/web/**（映射为 web/**）的 sha256；由 scripts/gen-integrity.mjs 生成',
   files: entries,
 };
 fs.writeFileSync(OUT, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');

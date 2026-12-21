@@ -29,17 +29,23 @@ let timer = /** @type {NodeJS.Timeout | null} */ (null);
 let running = false;
 let lastNotified = 0;
 
-/** 热更生效时，实际运行的文件在 overlay 里；校验必须看「真正被加载的那份」 */
-function activeServerRoot() {
+const builtinServerRoot = () => path.join(app.getAppPath(), 'server');
+const builtinWebRoot = () => path.join(app.getAppPath(), 'dist', 'web');
+const overlayCurrentRoot = () => {
   const st = hotfix().state();
   const root = hotfix().dir?.root;
-  return st.activeSeq && root ? path.join(root, 'current', 'server') : path.join(app.getAppPath(), 'server');
+  return st.activeSeq && root ? path.join(root, 'current') : '';
+};
+
+/** 热更生效时，实际运行的文件在 overlay 里；校验必须看「真正被加载的那份」 */
+function activeServerRoot() {
+  const ov = overlayCurrentRoot();
+  return ov ? path.join(ov, 'server') : builtinServerRoot();
 }
 
 function activeWebRoot() {
-  const st = hotfix().state();
-  const root = hotfix().dir?.root;
-  return st.activeSeq && root ? path.join(root, 'current', 'web') : path.join(app.getAppPath(), 'dist', 'web');
+  const ov = overlayCurrentRoot();
+  return ov ? path.join(ov, 'web') : builtinWebRoot();
 }
 
 function getIntegrity() {
@@ -48,6 +54,11 @@ function getIntegrity() {
       appRoot: app.getAppPath(),
       serverRoot: activeServerRoot,
       webRoot: activeWebRoot,
+      // 热更增量包只含改过的文件：overlay 缺失的逐文件回落内置版本再核验，
+      // 否则装过任意热更后自检会把未改动的内置文件全报成「缺失」
+      fallbackServerRoot: builtinServerRoot,
+      fallbackWebRoot: builtinWebRoot,
+      overlayRoot: overlayCurrentRoot,
       shellVersion: app.getVersion(),
       hotfix: hotfix(),
       // 开发模式的 dist/web 每次构建都换 hash，不能按发布版的口径去判「文件缺失」

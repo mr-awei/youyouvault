@@ -193,6 +193,12 @@ export function createHotfix({
           writeState(st);
         }
       }
+    } else if (st.active) {
+      // 状态里记着 active，但 current 目录已经不在了（被安全软件/用户删了）：
+      // 清掉脏记录，避免上层误以为热更仍生效、按叠加层去校验文件
+      st.active = null;
+      st.boot = null;
+      writeState(st);
     }
     return out;
   };
@@ -264,7 +270,14 @@ export function createHotfix({
     try {
       fs.renameSync(from, dir.current);
     } catch (err) {
-      // 换不进去（跨盘/占用）：保持原样，等下次启动再试
+      // 换不进去（跨盘/占用）：把刚让位的旧 current 挪回来，别让热更目录凭空消失
+      try {
+        if (fs.existsSync(dir.previous) && !fs.existsSync(dir.current)) {
+          fs.renameSync(dir.previous, dir.current);
+        }
+      } catch {
+        /* 恢复失败则下次启动退回内置版本 */
+      }
       console.warn('[hotfix] 换入失败：', err?.message || err);
       return;
     }
@@ -341,12 +354,16 @@ export function createHotfix({
    * - 只下载、验、放到 pending-<seq>，真正生效由 boot() 或 applyPending() 负责
    */
   /**
-   * @param {{ lastSeqHint?: number }} [opts]
+   * @param {{ lastSeqHint?: number, allowActiveSeq?: boolean }} [opts]
    */
-  const check = async ({ lastSeqHint = 0 } = {}) => {
+  const check = async ({ lastSeqHint = 0, allowActiveSeq = false } = {}) => {
     if (!enabled) return { updated: false, error: '未配置热更公钥' };
     const st = readState();
-    const lastSeq = Math.max(Number(st.lastSeq) || 0, Number(st.active?.seq) || 0, Number(lastSeqHint) || 0);
+    const floor = Math.max(Number(st.lastSeq) || 0, Number(st.active?.seq) || 0, Number(lastSeqHint) || 0);
+    // 完整性修复：允许重新拉「当前生效的同一份」补文件；只把门槛降到 active.seq - 1，
+    // 不会放行更旧的包（之前取 max，门槛始终 >= active.seq，同 seq 永远被拒）
+    const lastSeq =
+      allowActiveSeq && Number(st.active?.seq) > 0 ? Math.min(floor, Number(st.active.seq) - 1) : floor;
     const { manifest, error } = await fetchManifest(lastSeq);
     if (!manifest) return { updated: false, error };
 
@@ -435,10 +452,10 @@ export function createHotfix({
 
   /**
    * 完整性修复用：重新下载「当前生效的那一个 seq」的包。
-   * check() 默认会跳过 <= lastSeq 的包（防重复下载），这里把提示值压低一位，
-   * 让它愿意重下同一份 —— 文件被安全软件删掉时，需要的正是「把同一版再补一遍」。
+   * check() 默认会跳过 <= lastSeq 的包（防重复下载），这里显式放行同一 seq，
+   * 让文件被安全软件删掉时能把同一版再补一遍。
    */
-  const repair = () => check({ lastSeqHint: Math.max(0, (Number(readState().active?.seq) || 0) - 1) });
+  const repair = () => check({ allowActiveSeq: true });
 
   const state = () => {
     const st = readState();

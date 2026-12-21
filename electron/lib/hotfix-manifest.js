@@ -55,11 +55,11 @@ export function signManifest(manifest, privateKeyPem) {
 }
 
 /**
- * 只有这三类目录允许进热更包。
+ * 只有这几类目录允许进热更包（shared 被 server 直接相对导入，不能漏）。
  * electron/（壳）、package.json（依赖树）、原生模块（*.node/*.dll）一旦放行，
  * 就等于让「远程执行」越过安装包这道唯一的用户确认环节。
  */
-const ALLOWED_PREFIX = /^(server|web|plugins)\//;
+const ALLOWED_PREFIX = /^(server|web|plugins|shared)\//;
 const FORBIDDEN_EXT = /\.(node|dll|exe|so|dylib|msi|bat|cmd|ps1|vbs)$/i;
 
 /** 包内相对路径是否允许（同时挡掉 ../ 与绝对路径穿越） */

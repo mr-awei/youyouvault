@@ -28,6 +28,7 @@ const OUT_DIR = path.join(root, 'release-build', 'hotfix');
 /** 哪些目录进包（from 是工作区路径，to 是包内路径） */
 const ROOTS = [
   { from: 'server', to: 'server', skip: [/hotfix-entry\.js$/, /hotfix-loader\.mjs$/] },
+  { from: 'shared', to: 'shared' },
   { from: path.join('dist', 'web'), to: 'web' },
 ];
 

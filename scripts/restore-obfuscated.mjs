@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BACKUP_ROOT = path.join(ROOT, '.obfuscate-backup');
-const targets = ['electron', 'server'];
+const targets = ['electron', 'server', 'shared'];
 
 const dirs = fs.existsSync(BACKUP_ROOT)
   ? fs

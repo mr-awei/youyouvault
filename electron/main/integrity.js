@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
  * 当成可疑文件隔离掉，或者磁盘错误写坏文件。表现是「软件能打开，但某个功能
  * 莫名其妙报错」，用户完全不知道是文件没了 —— 这种问题看日志也未必看得出来。
  *
- * 做法：构建时把 server/** 与 dist/web/** 的 sha256 写进 electron/integrity-manifest.json，
+ * 做法：构建时把 server/**、shared/** 与 dist/web/** 的 sha256 写进 electron/integrity-manifest.json，
  * 启动后（延迟）+ 每 6 小时按清单核对一次。缺文件时优先用「已签名」的热更包静默补齐，
  * 补不上的才提示重新运行安装包（绝不后台静默执行 exe —— 那才是安全软件最敏感的行为）。
  */
@@ -30,6 +30,9 @@ function sha256(buf) {
  *   appRoot: string,
  *   serverRoot: () => string,
  *   webRoot: () => string,
+ *   fallbackServerRoot?: () => string,
+ *   fallbackWebRoot?: () => string,
+ *   overlayRoot?: () => string,
  *   shellVersion: string,
  *   hotfix?: { repair: () => Promise<any>, state: () => any } | null,
  *   isPackaged?: boolean,
@@ -39,6 +42,9 @@ export function createIntegrity({
   appRoot,
   serverRoot,
   webRoot,
+  fallbackServerRoot = null,
+  fallbackWebRoot = null,
+  overlayRoot = null,
   shellVersion,
   hotfix = null,
   // 开发模式下 dist/web 每次 vite build 都会换 hash 文件名，与构建期生成清单天然对不上；
@@ -61,10 +67,33 @@ export function createIntegrity({
     }
   }
 
+  /** 热更叠加层只带改动过的文件：叠加层没有的，必须回落内置版本，不能直接判缺失 */
+  function resolveWithFallback(primaryRoot, fallbackRoot, sub) {
+    const primary = path.join(primaryRoot(), sub);
+    if (fallbackRoot && !fs.existsSync(primary)) {
+      try {
+        const builtin = path.join(fallbackRoot(), sub);
+        if (fs.existsSync(builtin)) return builtin;
+      } catch {
+        /* 回落失败按原路径报缺失 */
+      }
+    }
+    return primary;
+  }
+
   /** manifest 里的相对路径 → 磁盘上的实际路径（热更 overlay 优先） */
   function resolve(rel) {
-    if (rel.startsWith('server/')) return path.join(serverRoot(), rel.slice('server/'.length));
-    if (rel.startsWith('web/')) return path.join(webRoot(), rel.slice('web/'.length));
+    if (rel.startsWith('server/')) return resolveWithFallback(serverRoot, fallbackServerRoot, rel.slice('server/'.length));
+    if (rel.startsWith('web/')) return resolveWithFallback(webRoot, fallbackWebRoot, rel.slice('web/'.length));
+    if (rel.startsWith('shared/')) {
+      const sub = rel.slice('shared/'.length);
+      const ov = overlayRoot?.();
+      if (ov) {
+        const p = path.join(ov, 'shared', sub);
+        if (fs.existsSync(p)) return p;
+      }
+      return path.join(appRoot, rel);
+    }
     return path.join(appRoot, rel);
   }
 

@@ -21,6 +21,8 @@ const OUT = path.join(OUT_DIR, 'SHA256SUMS.txt');
 
 /** 本机可能残留上一个版本的安装包，只对当前版本出清单 */
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+/** 精确匹配当前版本：includes(VERSION) 会把 1.11.10 误当成 1.11.1 */
+const VERSION_RE = new RegExp(`-${VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.(?:exe|exe\\.blockmap)$`, 'i');
 
 /** 更新清单由 electron-builder 每次覆盖，不参与版本过滤 */
 const LATEST = /^latest\.ya?ml$/i;
@@ -52,7 +54,7 @@ for (const entry of fs.readdirSync(SRC_DIR, { withFileTypes: true })) {
   if (SKIP_DIRS.has(entry.name)) continue;
   if (!WANTED.some((re) => re.test(entry.name))) continue;
   // 安装包与 blockmap 必须带当前版本号；latest.yml 由本次构建覆盖，直接收
-  if (!LATEST.test(entry.name) && !entry.name.includes(VERSION)) continue;
+  if (!LATEST.test(entry.name) && !VERSION_RE.test(entry.name)) continue;
   files.push(entry.name);
 }
 files.sort();

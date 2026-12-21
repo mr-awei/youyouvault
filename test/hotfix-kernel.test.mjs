@@ -225,6 +225,45 @@ test('check() 从 feed 拉清单与整包，落到 pending', async () => {
   }
 });
 
+test('repair() 能重新下载与当前生效同 seq 的包（完整性修复）', async () => {
+  const { buf, manifest } = await packZip();
+  const fetchImpl = async (url) => {
+    if (url.endsWith('manifest.json')) return new Response(JSON.stringify(manifest), { status: 200 });
+    if (url === manifest.urls[0]) return new Response(buf, { status: 200 });
+    return new Response('not found', { status: 404 });
+  };
+  const s = sandbox({ fetchImpl });
+  try {
+    await s.hot.importZip(writePack(s.base, buf));
+    assert.equal(s.hot.boot().mode, 'overlay');
+    s.hot.markReady();
+    // 生效后文件被删：再走普通 check 会因 seq 不涨被拒，必须走 repair
+    assert.equal((await s.hot.check()).updated, false);
+    const res = await s.hot.repair();
+    assert.equal(res.updated, true, res.error);
+    assert.equal(res.seq, 1);
+    assert.equal(s.hot.state().pendingSeq, 1);
+  } finally {
+    s.done();
+  }
+});
+
+test('current 目录丢失时清掉脏 active，不再误报热更生效', async () => {
+  const s = sandbox();
+  try {
+    const { buf } = await packZip();
+    await s.hot.importZip(writePack(s.base, buf));
+    assert.equal(s.hot.boot().mode, 'overlay');
+    s.hot.markReady();
+    fs.rmSync(s.hot.dir.current, { recursive: true, force: true });
+    const decision = s.hot.boot();
+    assert.equal(decision.mode, 'builtin');
+    assert.equal(s.hot.state().activeSeq, 0);
+  } finally {
+    s.done();
+  }
+});
+
 test('下载地址全都取不到包 → 报错且不落 pending', async () => {
   const { manifest } = await packZip();
   const fetchImpl = async (url) => {

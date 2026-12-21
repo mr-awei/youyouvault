@@ -66,10 +66,11 @@ test('被签名的串不含 sig 字段', () => {
   assert.equal(manifestPayload(signed), manifestPayload(baseManifest()));
 });
 
-test('白名单只放 web / server / plugins，且挡掉穿越', () => {
+test('白名单放 web / server / plugins / shared，且挡掉穿越', () => {
   assert.equal(fileAllowed('web/index.html'), true);
   assert.equal(fileAllowed('server/lib/a.js'), true);
   assert.equal(fileAllowed('plugins/x/manifest.json'), true);
+  assert.equal(fileAllowed('shared/oms-auth.mjs'), true, 'server 直接相对导入 shared，热更必须能带');
   // 以下都属于「壳」，只能走安装包
   assert.equal(fileAllowed('electron/main.js'), false);
   assert.equal(fileAllowed('package.json'), false);
