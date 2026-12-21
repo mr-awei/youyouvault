@@ -20,7 +20,7 @@ import { transform } from 'esbuild';
 import JavaScriptObfuscator from 'javascript-obfuscator';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TARGETS = ['electron', 'server'];
+const TARGETS = ['electron', 'server', 'shared'];
 const BACKUP_ROOT = path.join(ROOT, '.obfuscate-backup');
 /** 授权验签相关的文件额外做字符串加密、控制流混淆，抬高静态分析成本 */
 const SENSITIVE = new Set(['server/lib/license.js', 'server/lib/license-core.js']);

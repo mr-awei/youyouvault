@@ -110,6 +110,7 @@
     "files": [
       "electron/**/*",
       "server/**/*",
+      "shared/**/*",
       "plugins/**/*",
       "dist/web/**/*",
       "package.json",
