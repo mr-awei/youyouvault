@@ -497,9 +497,6 @@ class OmsClient {
    */
   async uploadOssFile(filePath, originalName, sku) {
     const buf = await fsp.readFile(filePath);
-    if (buf.length > 10 * 1024 * 1024) {
-      throw new Error(`图片超过 OSS 10MB 限制：${path.basename(filePath)}`);
-    }
     const sig = await this.rawRequest('/oms-admin/get_post_signature_for_oss_upload', { method: 'GET' });
     if (!sig?.bucket || !sig?.accessKeyId || !sig?.accessKeySecret || !sig?.region || !sig?.token) {
       throw new Error('获取 OSS 上传签名失败');
@@ -523,7 +520,8 @@ class OmsClient {
         stsToken: sig.token,
       }),
     });
-    // 网页端用单次 PUT（不是分片上传）；图片都在 10MB 内，PUT 更少请求也更贴近后台记录
+    // 和网页端「上传文件夹」一致：OSS SDK 直接 PUT，不设前端 10MB 之类的体积上限
+    // （网页端本身不限制；若 OSS 侧策略拒绝会返回真实错误）
     const result = await store.put(key, buf);
     const url = result?.url || `https://${sig.bucket}.${sig.region}.aliyuncs.com/${key}`;
     return { key, url, originalName: name, ext };
