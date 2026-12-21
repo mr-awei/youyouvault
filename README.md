@@ -1,6 +1,6 @@
 # 图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.11.1-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.11.2-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-系统要求与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#8-架构与数据流)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#10-常用命令)
@@ -66,7 +66,7 @@ Windows 桌面端（Electron）＋ 本地服务（Node）＋ Web UI，同一套�
 每个 Release 说明里都带有该安装包的 **SHA256**，下载后先核对：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.11.1.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.11.2.exe SHA256
 ```
 
 输出的哈希与 Release 说明里的一致才可以安装；不一致说明下载不完整或被替换，请重新下载。Release 同时附带 `SHA256SUMS.txt`（安装包、blockmap、`latest.yml` 的哈希），格式为 `sha256sum` 风格，便于批量核对。
@@ -674,7 +674,7 @@ npm run start          # 只跑本地服务（浏览器访问）
 | --- | --- |
 | `lint` | ESLint + 全量 `node --check` + 强制 `// @ts-check` |
 | `typecheck` | 渲染层 / 主进程 / lib / server 四套 tsconfig + DTO 漂移检查 |
-| `unit` | 纯函数、数据库迁移、授权、同步决策、路径安全、更新策略等（当前 586 项） |
+| `unit` | 纯函数、数据库迁移、授权、同步决策、路径安全、更新策略、打包清单等（当前 626 项） |
 | `smoke` | 真起服务：健康检查、401 / 带 token 200、首页 CSP、SSE、设置脱敏、免费 402 → 激活 → 放行（当前 119 项） |
 | `bench:quick` | 关键接口 p50 / p95 门槛（2 万行） |
 | `verify:manual` | 手工验证脚本登记检查（8 个脚本存在且语法通过） |
@@ -708,7 +708,7 @@ CI（`.github/workflows`）：
 
 `npm run dist:secure` 会：
 
-1. 用 esbuild 压缩 `electron/` 与 `server/` 下的所有 JS / MJS（`.cjs` 原样保留并逐字节自检——转成 ESM 会丢掉具名导出，安装后直接起不来）；
+1. 用 esbuild 压缩 `electron/`、`server/`、`shared/` 下的所有 JS / MJS（`.cjs` 原样保留并逐字节自检——转成 ESM 会丢掉具名导出，安装后直接起不来）；
 2. 对 `server/lib/license.js` 与 `license-core.js` 额外做**轻量**混淆：标识符重命名 + 字符串数组打散 + 低阈值控制流扁平化；
 3. 跑 `npm run dist -- --publish never` 打包（`vite build` → `gen-integrity` → electron-builder → `gen-checksums` → `release-notes`）；
 4. 无论成功失败都从 `.obfuscate-backup/<时间戳>/` 自动还原源码。
@@ -735,26 +735,26 @@ Get-Content release-build\release-body.md
 
 ```bash
 # 1 升版本（同步 package.json 与 package-lock.json）
-npm version 1.11.1 --no-git-tag-version
+npm version 1.11.2 --no-git-tag-version
 # 2 全量验证
 npm run verify
 # 3 提交
-git add -A && git commit -m "release: v1.11.1"
+git add -A && git commit -m "release: v1.11.2"
 git push origin main
 # 4 打 tag 并只推这一个 tag（CI 会自动构建、生成 SHA256、发 Release）
-git tag v1.11.1
-git push origin v1.11.1
+git tag v1.11.2
+git push origin v1.11.2
 ```
 
 - tag 必须是 `v` + 版本号，且与 `package.json` 一致；`latest.yml`、安装包名、Release 说明都从 `package.json` 取版本
 - 不要用 `git push --tags`：会把本地所有未推 tag 一起推上去，可能误触发多次正式发布
 - CI 成功后 `/releases/latest` 就是这一版；客户端自动更新从这里取
-- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.11.1`
+- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.11.2`
 - `workflow_dispatch` 只能出 `rolling` 预发布，不能代替正式 tag
 
 ### 12.5 热更
 
-改的是 `server/**` 或前端产物时，可以用签名热更包叠加运行，不必重新覆盖安装：
+改的是 `server/**`、`shared/**` 或前端产物时，可以用签名热更包叠加运行，不必重新覆盖安装：
 
 ```bash
 npm run build
@@ -765,14 +765,22 @@ node scripts/make-hotfix.mjs --notes "修导出首帧闪烁"
 | 能热更 | 不能热更（必须发安装包） |
 | --- | --- |
 | `server/**`（接口、导出、AI 调度） | `electron/**`（主进程、preload、窗口） |
-| `web/**`（前端产物） | `package.json`、原生模块（`*.node`）、插件二进制依赖 |
-| 文案、样式、图标等静态资源 | 需要新数据库迁移的改动 |
+| `shared/**`（前后端共用纯逻辑，如 `oms-auth.mjs`、`work-report-layout.mjs`） | `package.json`、原生模块（`*.node`）、插件二进制依赖 |
+| `web/**`（前端产物） | 需要新数据库迁移的改动 |
+| 文案、样式、图标等静态资源 |  |
 
-热更清单由 Ed25519 签名，`seq` 严格递增、`shellVersion` 必须**严格等于**当前应用版本、`schemaVersion` 必须与数据库迁移版本一致；包内只允许 `server|web|plugins/`，**禁止 `.node` / `.dll` / `.exe` / `package.json`**。生效策略默认「下次启动换入」，设置里可改为「立即应用」；启动看门狗发现连续两次未成功销账会自动隔离坏包并退回内置版本。**不要通过热更替换授权逻辑或公钥**，否则会出现「同一版本、两台机器行为不同」的排查噩梦。
+热更清单由 Ed25519 签名，`seq` 严格递增、`shellVersion` 必须**严格等于**当前应用版本、`schemaVersion` 必须与数据库迁移版本一致；包内只允许 `server|shared|web|plugins/`，**禁止 `.node` / `.dll` / `.exe` / `package.json`**。生效策略默认「下次启动换入」，设置里可改为「立即应用」；启动看门狗发现连续两次未成功销账会自动隔离坏包并退回内置版本。完整性修复允许重新下载当前生效的同一 `seq`。**不要通过热更替换授权逻辑或公钥**，否则会出现「同一版本、两台机器行为不同」的排查噩梦。
 
 ### 12.6 完整性自检
 
-`scripts/gen-integrity.mjs` 在打包前生成 `electron/integrity-manifest.json`（**已 gitignore，不随仓库提交**），记录 `server/**` 与 `dist/web/**`（映射为 `web/**`）每个文件的大小与 SHA256。客户端启动 30 秒后首次、之后每 6 小时核对；发现缺失 / 损坏优先用已签名热更包静默补齐，补不上才提示重跑安装包，不会在后台执行 exe。
+`scripts/gen-integrity.mjs` 在打包前生成 `electron/integrity-manifest.json`（**已 gitignore，不随仓库提交**），记录 `server/**`、`shared/**` 与 `dist/web/**`（映射为 `web/**`）每个文件的大小与 SHA256。客户端启动 30 秒后首次、之后每 6 小时核对；热更叠加层只带改过的文件，核验时未改动的文件逐项回落 `app.asar` 内置版本，不会误报缺失；发现缺失 / 损坏优先用已签名热更包静默补齐，补不上才提示重跑安装包，不会在后台执行 exe。
+
+### 12.7 更新与安装加固（v1.11.2）
+
+- **打包清单必须覆盖跨目录相对导入**：`package.json` 的 `build.files` 已包含 `shared/**/*`；`test/package-files.test.mjs` 会扫描 `server/`、`electron/` 的相对 import，漏目录直接单测失败（v1.11.1 安装版启动报 `ERR_MODULE_NOT_FOUND` 即此原因，旧包需重新安装 v1.11.2）。
+- **更新安装前停服要等进程真正退出**：`ServerHost.stop()` 优雅停服 3 秒超时后强杀进程树，再等最多 2 秒确认退出，避免 NSIS 覆盖文件时仍被占用。
+- **热更与完整性自检同步覆盖 `shared/`**：热更白名单、热更打包、`gen-integrity`、混淆与还原脚本均纳入 `shared/`；热更换入失败会还原旧 `current`，脏状态会在启动时清理。
+- **发布校验按完整版本号匹配**：`gen-checksums.mjs` 用 `-<version>.exe` / `.exe.blockmap` 精确匹配，避免 `1.11.1` 误收 `1.11.10` 之类旧/新安装包；发版前清掉 `release-build/` 中旧版本安装包。
 
 ---
 
