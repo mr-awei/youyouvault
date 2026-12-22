@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>图库 TuKu · 本地素材管理器（产品介绍）</title>
+<title>优优图库 TuKu · 本地素材管理与条码分文件夹</title>
 <style>
   :root{
     --bg:#f7f9fc;--line:#e4e9f2;--text:#0f172a;--muted:#475569;--dim:#64748b;
@@ -146,7 +146,7 @@
           <rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M4 17l5-4 4 3 3-2 4 3"/>
         </svg>
       </span>
-      <span>图库 TuKu<small>本地素材管理器 · Windows</small></span>
+      <span>优优图库 TuKu<small>本地素材管理 · 条码分文件夹 · Windows</small></span>
     </div>
     <div class="nav-links">
       <a href="#features">功能</a><a href="#spot">特色</a><a href="#stats">实测</a>
@@ -158,11 +158,11 @@
 <header class="hero">
   <div class="hero-in">
     <div>
-      <span class="kicker">素材不出你的硬盘 · 不用注册账号</span>
-      <h1>把散落各处的素材<br>收进一个<em>随手就能找回来</em>的库</h1>
+      <span class="kicker">素材不出你的硬盘 · 条码分文件夹 + OMS 工作流</span>
+      <h1>把散落的素材收进一个库<br>把整批产品图<em>按条码理成文件夹</em></h1>
       <p class="lede">
-        设计稿、RAW 照片、视频、3D 模型、字体、PDF、Office 文档——扔进图库 TuKu 就能看、能搜、能改、能直接拖出去用。
-        <b>全程在本机完成</b>：不上传、断网照常用。
+        它既是本地素材管理器，也是电商产品图的条码整理流水线：送货单条码照自动识别主 SKU 并分组，到 OMS 补全完整编码 / 产品名 / 运营，再完成建文件夹、1:1 构图、白平衡、编号、入库、上传与工作日报。
+        设计稿、RAW、视频、3D、字体、PDF、Office 文档也能放进同一个库，<b>原图不搬不改名，本地数据留在你自己的硬盘</b>。
       </p>
       <div class="cta">
         <a class="btn primary" href="#features">看看它到底能做什么 →</a>
@@ -216,11 +216,25 @@
 <section id="features">
   <div class="sec-head">
     <span class="sec-no">02</span>
-    <h2>八个方面的功能，按你干活儿的顺序排</h2>
-    <p class="sec-sub">下面每一条都已经装进安装包里，不是"规划中"。看的时候可以直接对照你自己的工作流。</p>
+    <h2>九个方面的功能，按你干活儿的顺序排</h2>
+    <p class="sec-sub">下面每一条都已经装进安装包里，不是"规划中"。条码分文件夹是当前投入最多的核心工作流，其余能力围绕本地素材库展开。</p>
   </div>
 
   <div class="cats">
+    <div class="cat">
+      <h3>条码分文件夹 <span class="tag">核心工作流 · 专业版</span></h3>
+      <p class="sub">拍完产品接着拍送货单，后面的分组、查编码、建夹、编号、上传和日报一次串起来。</p>
+      <ul>
+        <li><b>十步流水线</b>：识别主 SKU → 查询完整编码 → 核对编码 → 创建文件夹 → 1:1 构图 → 白平衡 → 图片编号 → 入库 → 上传 OMS → 生成 Excel。</li>
+        <li><b>清晰条码不漏识</b>：黄色占比初筛 + 四方向 OCR；常规档读不出时自动补跑灰度增强档，强黄面单再用一维码解码兜底。未分组或分错的图可勾选「识别为条码并拆分」。</li>
+        <li><b>OMS 联动</b>：登录 OMS 后用 5 位主 SKU 补全完整编码 / 产品名 / 运营；先打开流程再登录会自动重查；整批解析不按 50 个截断。</li>
+        <li><b>建夹与画质</b>：按「输出根目录 / 日期 / 编码」建夹；构图 / 白平衡 / 编号不降低 DPI、不做二次有损压缩；eBay 直接在外层缩略图按点击顺序选前五张（角标 1~5）。</li>
+        <li><b>上传与日报</b>：产品图核对名称后传 OSS，不设 10 MB 本地限制；工作日报为 A–L 列，M 列留空且不画边框，L 列按合并区放文件夹截图。</li>
+        <li><b>进度保护</b>：切到其他页面流程不卸载、进度不丢；Esc 不退出流程，只有重置按钮或重启才清空当前会话。</li>
+      </ul>
+      <p class="foot">现成文件夹也可以直接选入，从编号 / 入库 / 上传 / 报表任意一步开始。</p>
+    </div>
+
     <div class="cat">
       <h3>收集 <span class="tag">从哪儿来都行</span></h3>
       <p class="sub">素材进来的方式，决定了你愿不愿意真的用它。</p>
@@ -229,7 +243,7 @@
         <li><b>监听文件夹</b>：指定几个目录，往里丢文件就自动导入，可设递归深度 1–16。</li>
         <li><b>截图入库</b>：<b>Ctrl+Shift+S</b> 区域框选，存进当前库。</li>
         <li><b>手机扫码投送</b>：同一 Wi-Fi 下手机浏览器选文件上传，不用装 App。</li>
-        <li><b>条码拍摄流水线</b>：拍完产品拍送货单，自动按条码分组、编号、裁切、入库。</li>
+        <li><b>条码拍摄流水线</b>：整批产品图与送货单自动按条码分文件夹、查 OMS、编号、入库、上传并生成工作日报。</li>
         <li><b>收件箱</b>：新进来的先标"待整理"，侧栏统一过一遍再归档。</li>
       </ul>
       <p class="foot">重复文件按内容自动跳过；大库重扫只处理新增与变化的部分。</p>
@@ -305,7 +319,7 @@
         <li><b>无限画布</b>：把素材拖上去自由排布，拼成参考板。</li>
         <li><b>导出</b>：ZIP 批量（可转码）、HTML 画廊、Eagle 包、CSV / JSON、ASE 色板。</li>
       </ul>
-      <p class="foot">安装版会接管常见图片 / 视频 / 音频的「打开方式」，双击就用它打开。</p>
+      <p class="foot">当前安装包不注册系统文件关联：可在资源管理器右键「打开方式」选择本程序，或把文件 / 文件夹拖到主程序 exe 上导入。</p>
     </div>
 
     <div class="cat">
