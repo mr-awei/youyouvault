@@ -4,7 +4,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { splitGroupsAtBarcodes } from '../web/src/lib/barcode-group-split.ts';
+import { splitGroupsAtBarcodes, splitUngroupedAtBarcodes } from '../web/src/lib/barcode-group-split.ts';
 
 /** @param {Partial<any>} over */
 function group(files, over = {}) {
@@ -111,4 +111,32 @@ test('拆组：新组带着 decode 出来的候选和 OCR 原文', () => {
   const r = splitGroupsAtBarcodes(groups, [{ code: '', skip: false }], hits, (hit) => ({ code: hit.code, skip: false }));
   assert.deepEqual(r.groups[1].candidates, ['46004', 'P02611101382']);
   assert.equal(r.groups[1].rawText, '拍照送货单');
+});
+
+test('拆未分组：选中的条码照成组，前面仍留未分组，后面的图归新组', () => {
+  const r = splitUngroupedAtBarcodes(
+    ['a.jpg', 'b.jpg', 'C.jpg', 'd.jpg', 'e.jpg', 'F.jpg', 'g.jpg'],
+    hitsOf({ 'C.jpg': '46004', 'F.jpg': '46005' }),
+    (hit) => ({ code: hit.code, skip: false })
+  );
+  assert.deepEqual(r.ungrouped, ['a.jpg', 'b.jpg']);
+  assert.equal(r.groups.length, 2);
+  assert.equal(r.groups[0].barcodeFile, 'C.jpg');
+  assert.deepEqual(r.groups[0].files, ['d.jpg', 'e.jpg']);
+  assert.equal(r.groups[1].barcodeFile, 'F.jpg');
+  assert.deepEqual(r.groups[1].files, ['g.jpg']);
+  assert.deepEqual(r.created, [
+    { index: 0, file: 'C.jpg', code: '46004' },
+    { index: 1, file: 'F.jpg', code: '46005' },
+  ]);
+});
+
+test('拆未分组：没命中时原样返回', () => {
+  const r = splitUngroupedAtBarcodes(['a.jpg', 'b.jpg'], hitsOf({ 'zzz.jpg': '46004' }), () => ({
+    code: '',
+    skip: false,
+  }));
+  assert.deepEqual(r.ungrouped, ['a.jpg', 'b.jpg']);
+  assert.deepEqual(r.groups, []);
+  assert.deepEqual(r.created, []);
 });

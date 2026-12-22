@@ -45,6 +45,51 @@ export interface SplitResult<T> {
  * @param hits 文件名 → 重读结果；只有带 code 的才会被拆分
  * @param makeEdit 新组的初始编辑状态
  */
+export interface SplitUngroupedResult<T> {
+  /** 第一张命中的条码照之前仍留在未分组的图 */
+  ungrouped: string[];
+  groups: SplitGroup[];
+  edits: T[];
+  created: { index: number; file: string; code: string }[];
+}
+
+/**
+ * 未分组图片（首个条码之前）里挑出的条码照单独成组：
+ * 第一张命中条码之前的图保持未分组；条码照成为新组；它后面的图跟到该组。
+ */
+export function splitUngroupedAtBarcodes<T>(
+  ungrouped: string[],
+  hits: Map<string, BarcodeHit>,
+  makeEdit: (hit: BarcodeHit) => T
+): SplitUngroupedResult<T> {
+  const firstAt = ungrouped.findIndex((file) => hits.has(file));
+  if (firstAt < 0) return { ungrouped, groups: [], edits: [], created: [] };
+  const groups: SplitGroup[] = [];
+  const edits: T[] = [];
+  const created: { index: number; file: string; code: string }[] = [];
+  let current: SplitGroup | null = null;
+  for (const file of ungrouped.slice(firstAt)) {
+    const hit = hits.get(file);
+    if (hit) {
+      current = {
+        code: hit.code || '',
+        candidates: hit.candidates ? [...hit.candidates] : [],
+        rawText: hit.rawText || '',
+        barcodeText: hit.barcodeText || '',
+        barcodeFile: file,
+        files: [],
+        warnings: [],
+      };
+      groups.push(current);
+      edits.push(makeEdit(hit));
+      created.push({ index: groups.length - 1, file, code: hit.code || '' });
+    } else if (current) {
+      current.files.push(file);
+    }
+  }
+  return { ungrouped: ungrouped.slice(0, firstAt), groups, edits, created };
+}
+
 export function splitGroupsAtBarcodes<T>(
   groups: SplitGroup[],
   edits: T[],

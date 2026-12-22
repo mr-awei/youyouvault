@@ -61,7 +61,8 @@ export function register(app, ctx) {
         return res.status(400).json({ error: '尚未配置 OMS 账号', code: 'oms_not_configured' });
       }
       const raw = Array.isArray(req.body?.skus) ? req.body.skus : [];
-      const skus = raw.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 50);
+      // 不截断：整批产品超过 50 组时，后面组的完整编码 / 品名 / 运营也必须能补上
+      const skus = raw.map((s) => String(s || '').trim()).filter(Boolean);
       if (!skus.length) return res.status(400).json({ error: '没有需要查询的主 SKU' });
       const force = req.body?.force === true;
       const results = await omsClient.resolveMany(skus, { force });

@@ -25,7 +25,11 @@ import { useLicense } from '../app/LicenseGate';
 import { buildWorkReportTable } from '../lib/work-report-table';
 import { folderShotLayout } from '../../../shared/work-report-layout.mjs';
 import { isOmsAuthError } from '../../../shared/oms-auth.mjs';
-import { splitGroupsAtBarcodes, type BarcodeHit } from '../lib/barcode-group-split';
+import {
+  splitGroupsAtBarcodes,
+  splitUngroupedAtBarcodes,
+  type BarcodeHit,
+} from '../lib/barcode-group-split';
 import { confirmDialog, promptDialog } from '../components/Dialogs';
 import { useBeforeUnloadGuard } from '../hooks/useDiscardGuard';
 import { subscribeEvents } from '../events';
@@ -958,6 +962,17 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     await runOmsQuery(skus, skuOf, true);
   };
 
+  // 先打开流程再登录：登录成功后自动把已有分组的完整编码 / 产品名 / 运营补上
+  const prevOmsLoggedInRef = useRef(omsLoggedIn);
+  useEffect(() => {
+    const was = prevOmsLoggedInRef.current;
+    prevOmsLoggedInRef.current = omsLoggedIn;
+    if (!omsLoggedIn || was) return;
+    if (!scan?.groups.length || scanning) return;
+    void queryOms();
+    // 只在登录状态从 false → true 时触发一次；scan / scanning 取当时最新值
+  }, [omsLoggedIn]);
+
   /** 勾选的条码照片（key = 小写目录|文件名）：用于批量「重试读取 SKU」 */
   const [reSkuSel, setReSkuSel] = useState<Set<string>>(new Set());
   const [reSkuBusy, setReSkuBusy] = useState(false);
@@ -1050,11 +1065,15 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
    */
   const recognizeSelectedAsBarcode = async () => {
     if (!scan || splitBusy || !selectedFiles.length) return;
-    // 只处理产品图；条码照片有自己的「重试读取 SKU」，未分组的图不在这里动
+    // 可处理两类：已分组里的产品图（漏识别的条码照），以及未分组里首个条码之前的图
+    // （第一张条码本身没被自动认出来时，只能从这里勾选重读）
     const inGroup = new Set(scan.groups.flatMap((g) => g.files));
-    const items = selectedFiles.filter((f) => inGroup.has(f)).map((f) => ({ dir: scan.dir, file: f }));
+    const inUngrouped = new Set(scan.ungrouped);
+    const items = selectedFiles
+      .filter((f) => inGroup.has(f) || inUngrouped.has(f))
+      .map((f) => ({ dir: scan.dir, file: f }));
     if (!items.length) {
-      onToast('选中的不是产品图：条码照片请用工具栏的「重试读取 SKU」', 'error');
+      onToast('选中的不是可识别的图片：请勾选产品图或未分组图片后再试', 'error');
       return;
     }
     setSplitBusy(true);
@@ -1077,13 +1096,21 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       // 新组通常只读到 5 位主 SKU，记下来方便随后查 OMS 补完整编码
       const mainSkuOf = (hit: { code: string; candidates?: string[] }) =>
         (hit.candidates || []).find((c) => c.length === 5) || String(hit.code || '').match(/^(\d{4,6})/)?.[1] || '';
-      const split = splitGroupsAtBarcodes(scan.groups, edits, hits, (hit) => ({
+      const makeEdit = (hit: BarcodeHit) => ({
         code: hit.code || '',
         skip: false,
         mainSku: mainSkuOf(hit),
-      }));
-      const groups = split.groups;
-      const nextEdits = split.edits;
+      });
+      const ungroupedSplit = splitUngroupedAtBarcodes(scan.ungrouped, hits, makeEdit);
+      const split = splitGroupsAtBarcodes(scan.groups, edits, hits, makeEdit);
+      const offset = ungroupedSplit.groups.length;
+      const groups = [...ungroupedSplit.groups, ...split.groups];
+      const nextEdits = [...ungroupedSplit.edits, ...split.edits];
+      const created = [
+        ...ungroupedSplit.created,
+        ...split.created.map((c) => ({ ...c, index: c.index + offset })),
+      ];
+      const nextUngrouped = ungroupedSplit.ungrouped;
       // 条码照正好是该组第一张时，原组会变成没有产品图的空组：给个提示，跟自动分组的说法一致
       for (const g of groups) {
         if (!g.files.length && !g.warnings.some((w) => w.code === 'empty' || w.code === 'consecutive')) {
@@ -1092,15 +1119,20 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       }
       groupsRevRef.current += 1;
       setScan((prev) =>
-        prev ? { ...prev, groups, barcodeCount: prev.barcodeCount + hits.size } : prev
+        prev
+          ? {
+              ...prev,
+              groups,
+              ungrouped: nextUngrouped,
+              barcodeCount: prev.barcodeCount + hits.size,
+            }
+          : prev
       );
       setEdits(nextEdits);
       setSelectedFiles([]);
       // 新组通常只读到 5 位主 SKU，顺手查一次 OMS 把完整编码 / 产品名补上。
       // 只查新组：byIndex 里没有的索引会拿到空串，原组的编辑不受影响。
-      const byIndex = new Map(
-        split.created.map((c) => [c.index, mainSkuOf(hits.get(c.file) || { code: c.code })])
-      );
+      const byIndex = new Map(created.map((c) => [c.index, mainSkuOf(hits.get(c.file) || { code: c.code })]));
       const createdSkus = [...new Set([...byIndex.values()].filter((s) => /^\d{4,6}$/.test(s)))];
       if (omsLoggedIn && createdSkus.length) void runOmsQuery(createdSkus, (i) => byIndex.get(i) || '');
       const missed = items.length - hits.size;
@@ -1108,8 +1140,8 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
       const rebuilt = invalidateBuiltFolders();
       onToast(
         (missed
-          ? `已拆出 ${hits.size} 组，还有 ${missed} 张没认出编码（仍留在原组）`
-          : `已拆出 ${hits.size} 组：条码图从原组移出，它后面的产品图一起归到新组`) +
+          ? `已拆出 ${hits.size} 组，还有 ${missed} 张没认出编码（仍留在原分组）`
+          : `已拆出 ${hits.size} 组：选中的条码图单独成组，它后面的图一起归入新组`) +
           (rebuilt ? '；分组变了，回第 4 步「创建文件夹」重建一次即可，不用重新扫描' : ''),
         'info'
       );
