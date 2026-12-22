@@ -608,12 +608,14 @@ function hasLabelishText(text) {
  * 读一张面单：OCR 为主，一维码解码兜底。
  *
  * 顺序是「先便宜后昂贵」：
- *   1. 第一档 OCR：读不出字 → 这就是产品图，立刻收工（不再转方向、不再加档、也不解码）；
+ *   1. 第一档 OCR：读不出字时不能直接放弃，补跑一档灰度增强（实测纯黄底/斜拍面单
+ *      常规档返回空或「€b」噪声，灰度+自动对比+锐化能完整读出 主SKU 和编码）；
  *   2. 常规 + 增强档：拿到主 SKU / 完整编码就返回；
- *   3. 全都不行才解一维码（全分辨率 9 变体，单张好几秒），解出的多半是 PO 号。
+ *   3. 全都不行才解一维码（全分辨率 9 变体，单张好几秒），解出的多半是 PO 号；
+ *      strongYellow（黄纸占大半张）即使 OCR 全空也值得解码一次，避免漏掉清晰条码。
  * Windows OCR 不认 EXIF 方向、小图识别率也差，所以先放大重编码再识别。
  */
-export async function readLabelPhoto(abs, lang, isCancelled) {
+export async function readLabelPhoto(abs, lang, isCancelled, { strongYellow = false } = {}) {
   const stopNow = () => {
     if (isCancelled?.()) throw new ScanCancelledError();
   };
@@ -634,8 +636,9 @@ export async function readLabelPhoto(abs, lang, isCancelled) {
         stopNow();
         // 兜底档只在还没拿到 5 位主 SKU 时才跑，正常面单少一次 OCR
         if (v.rescue && hasFiveDigitCode(parsedList)) continue;
-        // 这个方向的第一档就没字，后面更清晰的档也读不出来，直接跳过
-        if (v !== OCR_VARIANTS[0] && !hasLabelishText(angleText)) continue;
+        // 探针档没读出像样文字时，仍补跑一档 sharp 灰度增强；
+        // 更贵的 sharp2 只在方向已确认有字、但还没拿到 5 位主 SKU 时再用
+        if (v !== OCR_VARIANTS[0] && v.tag !== 'sharp' && !hasLabelishText(angleText)) continue;
         const file = `${base}-${angle}-${v.tag}.jpg`;
         try {
           let pipe = sharp(abs, { failOn: 'none' })
@@ -657,7 +660,7 @@ export async function readLabelPhoto(abs, lang, isCancelled) {
         stopNow();
         if (!r.ok) continue;
         const text = String(r.text || '');
-        if (v.probe) angleText = text;
+        if (v.probe || (!hasLabelishText(angleText) && hasLabelishText(text))) angleText = text;
         if (text.length > bestText.length) bestText = text;
         const parsed = parseBarcodeText(text, '');
         parsedList.push(parsed);
@@ -667,7 +670,15 @@ export async function readLabelPhoto(abs, lang, isCancelled) {
       if (!hasLabelishText(angleText)) {
         // 有可能相机横着拍：给 90° 再试一次，两个方向都没字才认定是产品图
         blankAngles += 1;
-        if (blankAngles >= 2) return parseBarcodeText(bestText);
+        if (blankAngles >= 2) {
+          // 整张黄纸面单（黄占比 >= 35%）即使 OCR 全空，也可能条码本身清晰
+          if (strongYellow) {
+            stopNow();
+            const bc = await decodeBarcodeImage(abs).catch(() => null);
+            if (bc?.text) return parseBarcodeText(bestText, bc.text);
+          }
+          return parseBarcodeText(bestText);
+        }
         continue;
       }
       blankAngles = 0;
@@ -756,7 +767,9 @@ export async function scanDir(dir, { lang = '', onProgress, isCancelled } = {}) 
   await mapLimit(candidates, ocrWorkers, async (e) => {
     throwIfCancelled();
     try {
-      const parsed = await readLabelPhoto(e.abs, lang, isCancelled);
+      const parsed = await readLabelPhoto(e.abs, lang, isCancelled, {
+        strongYellow: e.yellow >= YELLOW_STRONG_RATIO,
+      });
       // OCR 常把空格/全角读乱，先归一化再判标签特征
       const normalized = toHalfWidth(parsed.rawText).toUpperCase().replace(/\s+/g, ' ');
       const compactText = normalized.replace(/\s+/g, '');

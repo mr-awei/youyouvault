@@ -5340,9 +5340,9 @@ function GroupRow({
             <div className="hint" style={{ marginTop: 2, wordBreak: 'break-all', color: 'var(--text)' }}>
               {i18n.t('kac371bde', { p0: group.barcodeText })}
             </div>
-          ) : (
-            <div className="hint" style={{ marginTop: 2 }}>
-              {i18n.t('k3b43a1cd')}
+          ) : edit.code.trim() ? null : (
+            <div className="hint" style={{ marginTop: 2, color: 'var(--warn, #d08b2c)' }}>
+              未解码到编码，请手动填写
             </div>
           )}
         </div>
