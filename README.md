@@ -1,6 +1,6 @@
 # 图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.11.2-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.11.3-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-系统要求与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#8-架构与数据流)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#10-常用命令)
@@ -66,7 +66,7 @@ Windows 桌面端（Electron）＋ 本地服务（Node）＋ Web UI，同一套�
 每个 Release 说明里都带有该安装包的 **SHA256**，下载后先核对：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.11.2.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.11.3.exe SHA256
 ```
 
 输出的哈希与 Release 说明里的一致才可以安装；不一致说明下载不完整或被替换，请重新下载。Release 同时附带 `SHA256SUMS.txt`（安装包、blockmap、`latest.yml` 的哈希），格式为 `sha256sum` 风格，便于批量核对。
@@ -297,7 +297,7 @@ flowchart LR
 | 4 | 创建文件夹 | 按「输出根目录 / 日期 / 编码」复制；可选日期下一级分类；可整批或单组建夹 |
 | 5 | 1:1 构图 | eBay 方形校验；可跳批量裁切台；默认只查 eBay |
 | 6 | 白平衡 | 按文件夹分区、大图精调；每夹点一次中性灰定色温色调 |
-| 7 | 图片编号 | eBay 手选前五张（按点击顺序 1.jpg…5.jpg），非 eBay 按拍摄顺序自动编号 |
+| 7 | 图片编号 | eBay 在外层产品图缩略图上直接按点击顺序选前五张（角标 1~5 对应 1.jpg…5.jpg），非 eBay 按拍摄顺序自动编号 |
 | 8 | 入库 | 登记进图库，层级跟随磁盘目录 |
 | 9 | 上传 OMS | 按 5 位主 SKU 核对名称后传 OSS；名称不一致停下等你确认 |
 | 10 | 生成 Excel | 工作日报 xlsx，可复制成可直接粘进 Excel 的表格 |
@@ -305,7 +305,8 @@ flowchart LR
 **扫描与分组**
 
 - 条码照判定分两道：先按黄色像素占比筛候选（阈值 **8%**，欠曝图先按整图亮度做增益），候选再逐张读面单文字认 4~6 位主 SKU / 送货单字样 / 完整编码；整张黄纸占画面 **35%** 以上时，即便「送货单」被 OCR 读花（实测读成「照送甾单」）也照样保留，读不出主 SKU 的黄色产品图退回产品图
-- 条码照拍暗（欠曝）或被挡住没被自动认出来时，在核对步骤从产品缩略图里勾选它，点「识别为条码并拆分」：读出编码后单独成组，同一组里排在它后面的产品图一起归到新组
+- OCR 常规档读不出字时会补跑灰度 + 自动对比 + 锐化增强档，强黄面单（≥35%）再以条码解码兜底；清晰但偏黄 / 略斜的整张面单也能正确识别并分组
+- 条码照拍暗（欠曝）、被挡住或落在未分组里没被自动认出来时，在核对步骤勾选产品缩略图或「未分组」里的图片，点「识别为条码并拆分」：读出编码后单独成组，同一组里排在它后面的产品图一起归到新组，未分组里排在它前面的图继续留在未分组
 - 手动调整分组（移入其它组 / 新建组）同样会作废已建文件夹，回第 4 步重建，免得入库 / 上传拿旧目录去对新分组
 - 首个条码之前的图片会单独列为「未分组」，确认属于第 1 组时可一键并进去
 
@@ -344,9 +345,9 @@ flowchart LR
 
 ### 5.12 OMS 与工作报表
 
-- **登录**：手机号 + 密码走 OMS 登录；授权手机号必须与登录账号一致才开启专业版
-- **解析**：5 位主 SKU → 完整编码 / 产品名，单次最多 50 个，并发 6
-- **产品图上传**：ali-oss + STS 临时凭证，对象键 `visualDesignProcess/images/<日期>/<SKU>/<MD5>.<ext>`，单文件上限 10 MB；上传后回写 designOss 记录
+- **登录**：手机号 + 密码走 OMS 登录；授权手机号必须与登录账号一致才开启专业版；先打开流程再登录时，登录成功后会自动补查现有分组的完整编码 / 产品名 / 运营
+- **解析**：整批主 SKU → 完整编码 / 产品名，并发 6；不按 50 个截断，全部组都会返回结果
+- **产品图上传**：ali-oss + STS 临时凭证，对象键 `visualDesignProcess/images/<日期>/<SKU>/<MD5>.<ext>`；不设本地 10 MB 上限，与浏览器上传一致；上传后回写 designOss 记录
 - **名称核对**：后台名称与本地产品名不一致时返回 409 `name_mismatch`，可在行内改成后台名称重试，也可一键「改成后台名称重试」
 - **工作日报**：12 列 xlsx（A–L），M 列保留为表外空白列；可另存文件夹截图 PNG、复制表格直接粘进 Excel
 - **视觉拍摄**：打印清单接口对接 WMS
@@ -674,7 +675,7 @@ npm run start          # 只跑本地服务（浏览器访问）
 | --- | --- |
 | `lint` | ESLint + 全量 `node --check` + 强制 `// @ts-check` |
 | `typecheck` | 渲染层 / 主进程 / lib / server 四套 tsconfig + DTO 漂移检查 |
-| `unit` | 纯函数、数据库迁移、授权、同步决策、路径安全、更新策略、打包清单等（当前 626 项） |
+| `unit` | 纯函数、数据库迁移、授权、同步决策、路径安全、更新策略、打包清单等（当前 628 项） |
 | `smoke` | 真起服务：健康检查、401 / 带 token 200、首页 CSP、SSE、设置脱敏、免费 402 → 激活 → 放行（当前 119 项） |
 | `bench:quick` | 关键接口 p50 / p95 门槛（2 万行） |
 | `verify:manual` | 手工验证脚本登记检查（8 个脚本存在且语法通过） |
@@ -735,21 +736,21 @@ Get-Content release-build\release-body.md
 
 ```bash
 # 1 升版本（同步 package.json 与 package-lock.json）
-npm version 1.11.2 --no-git-tag-version
+npm version 1.11.3 --no-git-tag-version
 # 2 全量验证
 npm run verify
 # 3 提交
-git add -A && git commit -m "release: v1.11.2"
+git add -A && git commit -m "release: v1.11.3"
 git push origin main
 # 4 打 tag 并只推这一个 tag（CI 会自动构建、生成 SHA256、发 Release）
-git tag v1.11.2
-git push origin v1.11.2
+git tag v1.11.3
+git push origin v1.11.3
 ```
 
 - tag 必须是 `v` + 版本号，且与 `package.json` 一致；`latest.yml`、安装包名、Release 说明都从 `package.json` 取版本
 - 不要用 `git push --tags`：会把本地所有未推 tag 一起推上去，可能误触发多次正式发布
 - CI 成功后 `/releases/latest` 就是这一版；客户端自动更新从这里取
-- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.11.2`
+- 构建失败会推 `ci-logs` 分支并上传日志 artifact；修复后重跑需要把 tag 前移：`git push -f origin refs/tags/v1.11.3`
 - `workflow_dispatch` 只能出 `rolling` 预发布，不能代替正式 tag
 
 ### 12.5 热更
@@ -781,6 +782,14 @@ node scripts/make-hotfix.mjs --notes "修导出首帧闪烁"
 - **更新安装前停服要等进程真正退出**：`ServerHost.stop()` 优雅停服 3 秒超时后强杀进程树，再等最多 2 秒确认退出，避免 NSIS 覆盖文件时仍被占用。
 - **热更与完整性自检同步覆盖 `shared/`**：热更白名单、热更打包、`gen-integrity`、混淆与还原脚本均纳入 `shared/`；热更换入失败会还原旧 `current`，脏状态会在启动时清理。
 - **发布校验按完整版本号匹配**：`gen-checksums.mjs` 用 `-<version>.exe` / `.exe.blockmap` 精确匹配，避免 `1.11.1` 误收 `1.11.10` 之类旧/新安装包；发版前清掉 `release-build/` 中旧版本安装包。
+
+### 12.8 条码流程与 OMS 修复（v1.11.3）
+
+- **先开流程再登录**：登录状态由未登录变为已登录后自动重查现有分组的完整编码、产品名与运营；OMS 整批解析不再按 50 个 SKU 截断。
+- **未分组条码重识别**：核对步骤勾选「未分组」里的图片点「识别为条码并拆分」也能单独成组，后面的图一起归入新组。
+- **清晰条码漏识**：Windows OCR 常规档空白时补跑灰度增强档，强黄面单再走条码解码兜底；编码已识别时不再显示误导性的「条码解码失败」。
+- **编号交互精简**：删除冗余的「选择前五张」独立面板，直接在外层产品图缩略图点选并显示 1~5 数字角标，外层顶部给出操作提示。
+- **上传大小**：移除上传 OSS 的 10 MB 本地限制，与浏览器上传保持一致。
 
 ---
 
