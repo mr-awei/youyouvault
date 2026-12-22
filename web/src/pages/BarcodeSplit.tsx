@@ -282,8 +282,7 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   const numberBusyRef = useRef(false);
   /** 正在读图片清单：读的过程中别急着报「读不到图片」 */
   const [numberReading, setNumberReading] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  /** 已整理好的历史文件夹可能上千个：编号行分批渲染，别一次挂上几千张缩略图 */
+    /** 已整理好的历史文件夹可能上千个：编号行分批渲染，别一次挂上几千张缩略图 */
   const [numberRowLimit, setNumberRowLimit] = useState(60);
   /** 入库结果 */
   const [imported, setImported] = useState<BarcodeImportResponse | null>(null);
@@ -718,7 +717,6 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
     setNumberFiles({});
     setNumberPicks({});
     setNumberReading(false);
-    setPickerOpen(false);
     setImported(null);
     setImportFailed(0);
     setImportSkipped(false);
@@ -2266,7 +2264,7 @@ const runScan = async () => {
 
   /**
    * 读取每个产品文件夹的图片并初始化前五张。
-   * 编号步骤的产品图行和「选择前五张」面板共用这份数据与选择顺序。
+   * 编号步骤的产品图行直接用这份数据与选择顺序。
    * 返回清单本身，方便调用方在同一次点击里拿到最新值（setState 还没生效）。
    * 单个文件夹读失败（被改名/删除）按空处理：别让一个坏文件夹卡住整步编号。
    */
@@ -2309,25 +2307,7 @@ const runScan = async () => {
     }
   };
 
-  /** 第 6 步：图片编号，编号直接作为最终文件名 */
-  const openNumberPicker = async () => {
-    if (!outputFolders.length) {
-      onToast('还没有创建文件夹', 'error');
-      return;
-    }
-    // 单独的读取态：否则「开始编号」按钮会跟着显示「编号中…」，看起来像已经在编号
-    setApplyMode('number-read');
-    try {
-      const { failed } = await ensureNumberFiles();
-      if (failed.length) {
-        onToast(`${failed.length} 个文件夹读不到图片（可能被改名或删除），已跳过`, 'error');
-      }
-      setPickerOpen(true);
-    } finally {
-      setApplyMode(null);
-    }
-  };
-
+  
   const toggleNumberPick = (dir: string, name: string) => {
     const cur = numberPicks[dir] || [];
     if (!cur.includes(name) && cur.length >= 5) {
@@ -2416,7 +2396,6 @@ const runScan = async () => {
         for (const r of res.results) map.set(r.dir.toLowerCase(), r);
         return [...map.values()];
       });
-      setPickerOpen(false);
       // 编号后磁盘上已经是 1.jpg…：用后端返回的清单回填。直接清空会让缩略图全部空掉
       // （现成文件夹模式还会误报「读不到图片」），重新编号也只能拿着失效的旧文件名去选。
       const byDir = new Map(res.results.map((r) => [r.dir.toLowerCase(), r.files]));
@@ -3649,6 +3628,23 @@ const runScan = async () => {
         );
       })()}
 
+      {currentKey === 'number' && (
+        <div
+          style={{
+            marginBottom: 10,
+            padding: '8px 10px',
+            borderRadius: 8,
+            border: '1px solid var(--border)',
+            background: 'var(--panel)',
+            fontSize: 12.5,
+            lineHeight: 1.7,
+          }}
+        >
+          <b>选前五张：</b>直接点下方产品图缩略图即可，按点击顺序对应 1.jpg～5.jpg（最多 5 张，数字角标就是最终编号）；
+          eBay 需选满前五张，非 eBay 不选会按拍摄顺序自动编号。
+        </div>
+      )}
+
       {/* 没有扫描结果：第 1 步的动作直接摆在这里，别只留一个报表入口 */}
       {!scan && !scanning && !manualDir && (
         <div className="empty">
@@ -4647,18 +4643,12 @@ const runScan = async () => {
                       已选 {totalNumberPicks} 张
                     </span>
                   )}
-                  {/* 现成文件夹模式在正文里已经逐列图，不需要再弹放大面板 */}
-                  {!!scan && (
-                    <button className="btn" onClick={() => void openNumberPicker()} disabled={applying}>
-                      {applyMode === 'number-read' ? '读取中…' : '选择前五张'}
-                    </button>
-                  )}
                   <button className="btn primary" onClick={() => void runNumber()} disabled={applying}>
                     {applyMode === 'number' ? '编号中…' : numbered ? '重新编号' : '开始编号'}
                   </button>
                   <span className="hint">
                     {scan
-                      ? 'eBay 要点缩略图按点击顺序定 1.jpg 起的前五张（最多 5 张，也可点「选择前五张」放大挑）；非 eBay 不用选，按拍摄顺序自动编号。'
+                      ? '直接在产品图缩略图上按点击顺序选前五张（数字角标 1~5 就是最终编号）；eBay 需选满，非 eBay 不选会按拍摄顺序自动编号。'
                       : 'eBay 文件夹要自己点满 1~5 张；非 eBay 不用点，按拍摄顺序自动编号。'}
                   </span>
                   {/* 只是「这次编哪些」：eBay 要挑前五张，非 eBay 自动编号，两边需求不同，能分开跑 */}
@@ -4825,110 +4815,7 @@ const runScan = async () => {
               </div>
             )}
 
-            {currentKey === 'number' && pickerOpen && (
-              <div
-                className="card"
-                style={{
-                  marginBottom: 12,
-                  maxHeight: '70vh',
-                  overflowY: 'auto',
-                  overscrollBehavior: 'contain',
-                }}
-                onWheel={(e) => e.stopPropagation()}
-              >
-                <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginBottom: 6 }}>
-                  <b>逐个产品选择前五张</b>
-                  <span className="hint">
-                    按点击顺序编号：第 1 次点的是 1.jpg，第 5 次点的是 5.jpg；非 eBay 不点就按拍摄顺序自动编号。
-                  </span>
-                  <button className="btn sm" style={{ marginLeft: 'auto' }} onClick={() => setPickerOpen(false)}>
-                    收起
-                  </button>
-                </div>
-                {outputFolders.map((f) => {
-                  const picked = numberPicks[f.folder] || [];
-                  const required = needManualPicks(f.code);
-                  return (
-                    <div
-                      key={f.folder}
-                      style={{ borderTop: '1px solid var(--border)', padding: '10px 0 4px' }}
-                    >
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginBottom: 6 }}>
-                        <b style={{ fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 12.5 }}>
-                          {f.code || '—'}
-                        </b>
-                        <span className="hint">
-                          {required ? `已选 ${picked.length}/5` : '非 eBay · 可不选，自动编号'}
-                        </span>
-                        {picked.length > 0 && (
-                          <button className="btn ghost sm" onClick={() => setNumberPicks((p) => ({ ...p, [f.folder]: [] }))}>
-                            清空这个产品
-                          </button>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {(numberFiles[f.folder] || []).map((name) => {
-                          const order = picked.indexOf(name);
-                          return (
-                            <button
-                              key={name}
-                              type="button"
-                              title={
-                                order >= 0
-                                  ? `${name}（第 ${order + 1} 张，点击取消）`
-                                  : `${name}（点击选中，按点击顺序编号）`
-                              }
-                              aria-label={order >= 0 ? `${name}，第 ${order + 1} 张` : name}
-                              aria-pressed={order >= 0}
-                              onClick={() => toggleNumberPick(f.folder, name)}
-                              style={{
-                                position: 'relative',
-                                width: 120,
-                                height: 120,
-                                padding: 0,
-                                border: order >= 0 ? '2px solid var(--accent, #4f8cff)' : '1px solid var(--border)',
-                                borderRadius: 10,
-                                overflow: 'hidden',
-                                cursor: 'pointer',
-                                background: 'var(--panel-strong)',
-                              }}
-                            >
-                              <img
-                                src={barcodeThumbUrl(f.folder, name, 260)}
-                                alt=""
-                                loading="lazy"
-                                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-                              />
-                              {order >= 0 && (
-                                <span
-                                  style={{
-                                    position: 'absolute',
-                                    top: 4,
-                                    left: 4,
-                                    minWidth: 22,
-                                    height: 22,
-                                    borderRadius: 11,
-                                    background: 'var(--accent, #4f8cff)',
-                                    color: '#fff',
-                                    fontSize: 12,
-                                    fontWeight: 700,
-                                    display: 'grid',
-                                    placeItems: 'center',
-                                  }}
-                                >
-                                  {order + 1}
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
+            
             {/* 当前步骤的结果反馈：数量、异常都摆在这里，不用去翻上面的卡片 */}
             <div className="hint" style={{ marginTop: 8 }}>
               {currentKey === 'scan' && '选择源目录后开始：标签照片开组，标签本身不进产品文件夹。'}
