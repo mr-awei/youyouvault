@@ -1,6 +1,6 @@
 # 优优图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.11.3-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.11.4-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-系统要求与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#7-架构与数据)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#8-开发命令)
@@ -83,7 +83,7 @@
 从 [Releases](https://github.com/mr-awei/youyouvault/releases/latest) 下载 `TuKu-Setup-<版本>.exe`。每个 Release 都附带 `SHA256SUMS.txt` 与说明里的 SHA256：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.11.3.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.11.4.exe SHA256
 ```
 
 哈希一致再安装；不一致说明下载不完整或被替换。Release 同时附带 `TuKu-Setup-<版本>.exe.blockmap` 与 `latest.yml`，供客户端增量更新使用。
