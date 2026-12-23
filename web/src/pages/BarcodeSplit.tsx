@@ -303,6 +303,15 @@ export default function BarcodeSplit({ onToast, folderId, activeFolder, activeLi
   /** 入库进度（SSE barcode-import 推送）：几千张时不让吸底条一直转圈没有数字 */
   const [barcodeImportProgress, setBarcodeImportProgress] = useState<{ done: number; total: number } | null>(null);
   const importIdRef = useRef('');
+  /** 库内静默登记：进行中的那次（改文件的操作先等它收尾，别读到改到一半的文件） */
+  const silentImportPromiseRef = useRef<Promise<void> | null>(null);
+  /** 已经自动登记过的文件夹签名（文件夹 + 编码 + 产品名 + 运营），签名变了才需要再补一次 */
+  const silentDoneRef = useRef<Set<string>>(new Set());
+  /** 每个签名已自动尝试的次数：真出错（坏图等）别无限重试，留给第 8 步手动处理 */
+  const silentTriesRef = useRef<Map<string, number>>(new Map());
+  const [silentImporting, setSilentImporting] = useState(false);
+  /** 静默登记失败后的重试节拍：改一下它就让 effect 再跑一轮 */
+  const [silentRetryTick, setSilentRetryTick] = useState(0);
   /** 创建文件夹 / 复制图片进度（SSE barcode-apply 推送）：几千张要复制好几分钟 */
   const [applyProgress, setApplyProgress] = useState<{ done: number; total: number } | null>(null);
   const applyIdRef = useRef('');
@@ -1889,6 +1898,8 @@ const runScan = async () => {
       });
       if (!ok) return;
     }
+    // 静默登记可能正在读旧的一批文件：等它收尾再重建，免得它读到会被挪进 .stale 的旧文件
+    if (silentImportPromiseRef.current) await silentImportPromiseRef.current;
     setApplyMode('copy');
     const applyId = `apply-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     applyIdRef.current = applyId;
@@ -2451,10 +2462,88 @@ const runScan = async () => {
     if (numberBusyRef.current) return;
     numberBusyRef.current = true;
     try {
+      // 静默登记正在后台读这同一批文件：等它收尾再改名，否则改名中途它会读到不存在的旧文件名
+      if (silentImportPromiseRef.current) await silentImportPromiseRef.current;
       await runNumberFlow();
     } finally {
       numberBusyRef.current = false;
     }
+  };
+
+  /** 入库请求里单个文件夹要带的字段：手动入库与库内静默登记共用同一套口径 */
+  const importGroupOf = (f: { sourceIndex: number; code: string; folder: string; subfolder: string }) => {
+    const edit = f.sourceIndex >= 0 ? edits[f.sourceIndex] : undefined;
+    const code = String(edit?.code || f.code || '').trim();
+    return {
+      code,
+      folder: f.folder,
+      subfolder: f.subfolder,
+      productName: edit?.productName || manualNames[f.code] || '',
+      operator: edit?.operator || operatorNames[f.code] || '',
+      mainSku: edit?.mainSku || code.match(/^(\d{4,6})/)?.[1] || '',
+    };
+  };
+
+  /**
+   * 入库请求的公共外壳：建夹之后用户可能又改过日期 / 根目录，必须按「文件夹实际建在哪」来传
+   * （applied.dateDir）；现成文件夹没有输出根 / 日期两层层级，把它的父目录当根、它本身当日期夹。
+   */
+  const importEnvelope = () => {
+    const builtDateDir = String(applied?.dateDir || '').trim();
+    const importRoot = builtDateDir
+      ? pathParent(builtDateDir)
+      : manualDir
+        ? pathParent(manualDir)
+        : rootDir.trim();
+    const importDateFolder = builtDateDir
+      ? pathBase(builtDateDir)
+      : manualDir
+        ? pathBase(manualDir)
+        : dateFolder.trim() || date;
+    return {
+      root: importRoot,
+      date: date || localToday(),
+      dateFolder: importDateFolder || date || localToday(),
+      parentFolderId: folderId,
+    };
+  };
+
+  /** 入库超过 10 分钟会超时：超时后轮询服务端把同一批结果取回，别当成白跑了 */
+  const requestImport = async (
+    payload: Parameters<typeof api.barcodeImport>[0]
+  ): Promise<BarcodeImportResponse> => {
+    try {
+      return await api.barcodeImport(payload);
+    } catch (err) {
+      if ((err as Error).name !== 'TimeoutError') throw err;
+      for (;;) {
+        const st = await api.barcodeImportResult(String(payload.importId || ''));
+        if (st.done) {
+          if (st.error) throw new Error(st.error);
+          if (!st.result) throw new Error('入库任务已中断，请重试');
+          return st.result;
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
+  };
+
+  /** 把一批入库结果并进已有结果：按文件夹保留最新一条，总数按最新结果重算，避免重复累加 */
+  const mergeImportResult = (
+    prev: BarcodeImportResponse | null,
+    next: BarcodeImportResponse
+  ): BarcodeImportResponse => {
+    const byFolder = new Map<string, BarcodeImportResponse['results'][number]>();
+    for (const r of prev?.results || []) byFolder.set(r.folder, r);
+    for (const r of next.results || []) byFolder.set(r.folder, r);
+    const results = [...byFolder.values()];
+    return {
+      ...next,
+      importPath: next.importPath || prev?.importPath,
+      results,
+      importedTotal: results.reduce((n, r) => n + (r.imported || 0), 0),
+      importSkippedTotal: results.reduce((n, r) => n + (r.importSkipped || 0), 0),
+    };
   };
 
   /** 第 7 步：把已编号的文件夹登记进图库（扫描建的文件夹、现成文件夹都支持） */
@@ -2484,65 +2573,17 @@ const runScan = async () => {
       onToast('没有勾选任何文件夹：先用「全选 / 只选 eBay / 只选 非eBay」选一批再入库', 'error');
       return;
     }
-    const groups = pickImport.map((f) => {
-      const edit = edits[f.sourceIndex];
-      const code = String(edit?.code || f.code || '').trim();
-      return {
-        code,
-        folder: f.folder,
-        subfolder: f.subfolder,
-        productName: edit?.productName || manualNames[f.code] || '',
-        operator: edit?.operator || operatorNames[f.code] || '',
-        mainSku: edit?.mainSku || code.match(/^(\d{4,6})/)?.[1] || '',
-      };
-    });
-    // 现成文件夹没有「输出根目录/日期」这两层：把它的父目录当根、它本身当日期文件夹，
-    // 后端只允许入库这两层下面的文件夹，传别的会被拒。
-    // 建夹之后用户可能又改过日期 / 根目录：入库必须按「文件夹实际建在哪」来传
-    // （applied.dateDir），用输入框重算会得到新目录，每个夹都会被判成「不在输出根目录/日期下」。
-    // outputFolders 的来源就是这两个：有 applied 用它的日期目录，否则用现成文件夹的父目录。
-    const builtDateDir = String(applied?.dateDir || '').trim();
-    const importRoot = builtDateDir
-      ? pathParent(builtDateDir)
-      : manualDir
-        ? pathParent(manualDir)
-        : rootDir.trim();
-    const importDateFolder = builtDateDir
-      ? pathBase(builtDateDir)
-      : manualDir
-        ? pathBase(manualDir)
-        : dateFolder.trim() || date;
+    const groups = pickImport.map(importGroupOf);
+    // 库内静默登记可能正在跑同一批文件夹：等它收尾再手动重跑，避免两边同时写同一批图
+    if (silentImportPromiseRef.current) await silentImportPromiseRef.current;
     // 入库几千张要跑几分钟：带上 importId 订阅服务端进度，别让界面一直停在「正在登记…」
     const importId = `import-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     importIdRef.current = importId;
     setBarcodeImportProgress({ done: 0, total: 0 });
     setApplyMode('import');
     try {
-      const importPayload = {
-        root: importRoot,
-        date: date || localToday(),
-        dateFolder: importDateFolder || date || localToday(),
-        parentFolderId: folderId,
-        importId,
-        groups,
-      };
-      let result: Awaited<ReturnType<typeof api.barcodeImport>>;
-      try {
-        result = await api.barcodeImport(importPayload);
-      } catch (err) {
-        // 几千张入库超过 10 分钟很常见：超时后轮询服务端把同一批结果取回，别让用户以为白跑了
-        if ((err as Error).name !== 'TimeoutError') throw err;
-        for (;;) {
-          const st = await api.barcodeImportResult(importId);
-          if (st.done) {
-            if (st.error) throw new Error(st.error);
-            if (!st.result) throw new Error('入库任务已中断，请重试');
-            result = st.result;
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 2000));
-        }
-      }
+      const importPayload = { ...importEnvelope(), importId, groups };
+      const result = await requestImport(importPayload);
       setImported(result);
       // 现成文件夹模式没有「构图」这条自动路径，清掉 override 会被拉回构图；停在本步点「下一步」
       if (scan) setStepOverride(null);
@@ -2777,7 +2818,8 @@ const runScan = async () => {
   /**
    * 已经在当前库里，不等于这一批「不用入库」：库监听只会按磁盘路径把图登记进去，
    * 用户在这页填的产品名 / 运营 / 完整编码 / 主 SKU 它一个都不认识。
-   * 所以进入「入库」步时自动跑一遍入库（见下方 autoImport effect），不再默认跳过。
+   * 所以某个文件夹只要拿到了这三样，就立刻静默登记（见下方 pendingSilentImports），
+   * 第 8 步不再默认跳过，也不用用户在那里等。
    */
 
   /**
@@ -3008,22 +3050,78 @@ const runScan = async () => {
     }），补齐后才能${action}${scan ? '' : '；也可以在下方取消勾选这些文件夹先跳过'}`;
 
   /**
-   * 库内输出自动入库（见上方说明）：进入「入库」步就在后台跑，不用用户再点。
-   * 只自动跑一次（按日期目录 + 文件夹列表去重），失败不重试，按钮还在，用户可以手动重跑。
+   * 库内静默登记：输出目录就在当前（被监听的）图库里，只要某个文件夹已经拿到
+   * 完整编码 + 产品名 + 运营名，就立刻把这一批登记进图库并写标签，不等第 8 步。
+   * 库监听只会按磁盘路径把图登记进去，不写产品名 / 运营 / 编码，所以这步必须由本页来做。
+   * 只提交「就绪且没登记过」的文件夹；失败最多自动重试 3 次，之后留给第 8 步手动。
    */
-  const autoImportKeyRef = useRef('');
+  const pendingSilentImports = (() => {
+    if (!insideActiveLib) return [] as { sig: string; group: ReturnType<typeof importGroupOf> }[];
+    const seenFolder = new Set<string>();
+    const out: { sig: string; group: ReturnType<typeof importGroupOf> }[] = [];
+    for (const f of pickedFolders('import')) {
+      const group = importGroupOf(f);
+      if (!isFullCode(group.code) || !group.productName.trim() || !group.operator.trim()) continue;
+      if (seenFolder.has(group.folder)) continue;
+      const sig = `${group.folder}\u0000${group.code}\u0000${group.productName}\u0000${group.operator}`;
+      if (silentDoneRef.current.has(sig)) continue;
+      if ((silentTriesRef.current.get(sig) || 0) >= 3) continue;
+      seenFolder.add(group.folder);
+      out.push({ sig, group });
+    }
+    return out;
+  })();
+  const pendingSilentSig = pendingSilentImports.map((p) => p.sig).join('\n');
+
   useEffect(() => {
-    if (!insideActiveLib || currentKey !== 'import') return;
-    if (imported || importSkipped || applying) return;
-    if (!outputFolders.length) return;
-    // 编号会把文件改名：没编完就入库，图库记录指向的旧文件名会失效
-    if (!stepDone.number) return;
-    if (missingCodesFor('import').length || !pickedFolders('import').length) return;
-    const key = `${applied?.dateDir || manualDir || ''}|${outputFolders.map((f) => f.folder).join('|')}`;
-    if (autoImportKeyRef.current === key) return;
-    autoImportKeyRef.current = key;
-    void runImport();
-  }, [insideActiveLib, currentKey, imported, importSkipped, applying, outputFolders, stepDone.number, applied, manualDir]);
+    if (!pendingSilentSig || applying || silentImportPromiseRef.current) return;
+    const todo = pendingSilentImports;
+    if (!todo.length) return;
+    setSilentImporting(true);
+    const bump = (list: typeof todo) => {
+      for (const t of list) {
+        const n = (silentTriesRef.current.get(t.sig) || 0) + 1;
+        silentTriesRef.current.set(t.sig, n);
+      }
+    };
+    const p = (async () => {
+      const importId = `auto-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      let retryLater = false;
+      try {
+        const result = await requestImport({
+          ...importEnvelope(),
+          importId,
+          groups: todo.map((t) => t.group),
+        });
+        const failedFolders = new Set(
+          (result.results || []).filter((r) => (r.importErrors || []).length > 0).map((r) => r.folder)
+        );
+        const failedTodos = todo.filter((t) => failedFolders.has(t.group.folder));
+        for (const t of todo) {
+          if (failedFolders.has(t.group.folder)) continue;
+          silentDoneRef.current.add(t.sig);
+        }
+        if (failedTodos.length) {
+          bump(failedTodos);
+          // 失败的那几个（并发冲突 / 临时读不到）过几秒再试，到次数上限就停，交给第 8 步
+          retryLater = failedTodos.some((t) => (silentTriesRef.current.get(t.sig) || 0) < 3);
+        }
+        setImported((prev) => mergeImportResult(prev, result));
+        // 部分失败同样不算完成：静默登记里出错的那几个要留在第 8 步让人看见 / 手动重试
+        setImportFailed((result.results || []).reduce((n, r) => n + (r.importErrors?.length || 0), 0));
+        onLibraryChanged();
+      } catch {
+        // 静默失败不打扰用户：记一次尝试，稍后自动重试
+        bump(todo);
+        retryLater = todo.some((t) => (silentTriesRef.current.get(t.sig) || 0) < 3);
+      } finally {
+        setSilentImporting(false);
+        silentImportPromiseRef.current = null;
+        if (retryLater) window.setTimeout(() => setSilentRetryTick((n) => n + 1), 3000);
+      }
+    })();
+    silentImportPromiseRef.current = p;
+  }, [pendingSilentSig, applying, silentRetryTick]);
 
   /** 进入某一步前必须齐备的东西；返回空串表示可以进入 */
   const canEnterStep = (key: StepKey): string => {
@@ -4671,22 +4769,45 @@ const runScan = async () => {
 
               {currentKey === 'import' && (
                 <>
-                  <button className="btn primary" onClick={runImport} disabled={applying}>
-                    {applyMode === 'import' ? '入库中…' : imported ? '重新入库' : '入库'}
-                  </button>
-                  {/* 跳过是可逆的：点错了能退回来，否则只能重扫/重建才能让这一步重新变成待办 */}
-                  <button
-                    className={importSkipped ? 'btn' : 'btn ghost'}
-                    disabled={applying}
-                    title={importSkipped ? '取消跳过：这一步会重新变成待办' : '这批不需要入库，直接进下一步'}
-                    onClick={() => {
-                      const next = !importSkipped;
-                      setImportSkipped(next);
-                      onToast(next ? '已跳过入库，可继续下一步' : '已取消跳过，入库这一步需要重新做', 'info');
-                    }}
-                  >
-                    {importSkipped ? '取消跳过入库' : '跳过入库'}
-                  </button>
+                  {insideActiveLib ? (
+                    // 库内输出在拿到「完整编码 + 产品名 + 运营」时就已静默登记，这一步只给提示，
+                    // 只有自动登记失败（重试 3 次仍失败）才需要手动点一下
+                    <>
+                      <span className="hint" style={{ fontWeight: 700 }}>
+                        {silentImporting
+                          ? '正在自动登记到图库（写入产品名 / 运营 / 编码）…'
+                          : imported && importFailed === 0
+                            ? `已自动登记 ${imported.importedTotal} 张（新入库）+ ${imported.importSkippedTotal} 张（补标签），无需手动操作`
+                            : importFailed > 0
+                              ? `自动登记有 ${importFailed} 个错误，点「重新入库」再试一次`
+                              : '拿到完整编码、产品名和运营名后会自动登记，无需手动操作'}
+                      </span>
+                      {!silentImporting && (importFailed > 0 || !imported) && (
+                        <button className="btn" onClick={runImport} disabled={applying}>
+                          {applyMode === 'import' ? '入库中…' : '立即入库'}
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <button className="btn primary" onClick={runImport} disabled={applying}>
+                        {applyMode === 'import' ? '入库中…' : imported ? '重新入库' : '入库'}
+                      </button>
+                      {/* 跳过是可逆的：点错了能退回来，否则只能重扫/重建才能让这一步重新变成待办 */}
+                      <button
+                        className={importSkipped ? 'btn' : 'btn ghost'}
+                        disabled={applying}
+                        title={importSkipped ? '取消跳过：这一步会重新变成待办' : '这批不需要入库，直接进下一步'}
+                        onClick={() => {
+                          const next = !importSkipped;
+                          setImportSkipped(next);
+                          onToast(next ? '已跳过入库，可继续下一步' : '已取消跳过，入库这一步需要重新做', 'info');
+                        }}
+                      >
+                        {importSkipped ? '取消跳过入库' : '跳过入库'}
+                      </button>
+                    </>
+                  )}
                   {pickRow('import', '入库')}
                   {pickCount('import') < outputFolders.length && (
                     <span className="hint">
@@ -4834,7 +4955,7 @@ const runScan = async () => {
                   : '编码和产品图都齐了（产品名可以到上传前再补）。')}
               {currentKey === 'copy' &&
                 `将复制到：${outputDateDir || '请先选择输出根目录'}${
-                  insideActiveLib ? '；目录在当前库内，到「入库」步会自动登记（写入产品名 / 运营 / 编码）' : ''
+                  insideActiveLib ? '；目录在当前库内，拿到完整编码 / 产品名 / 运营名就自动静默登记（写入这些标签）' : ''
                 }`}
               {currentKey === 'ratio' &&
                 (ratios
@@ -4865,7 +4986,7 @@ const runScan = async () => {
                         imported.importPath?.length ? `（${imported.importPath.join(' / ')}）` : ''
                       }`
                     : insideActiveLib
-                      ? `图片已经在当前库「${importTargetPath.join(' / ')}」下，到这一步会自动入库并写入产品名 / 运营 / 编码标签，无需手动点。`
+                      ? `图片已经在当前库「${importTargetPath.join(' / ')}」下，拿到完整编码 / 产品名 / 运营名后会自动静默登记并写入这些标签，无需手动点。`
                       : `登记到图库：${activeFolder?.name || activeLibName || '图库根'}`}
                   {/* 图库按绝对路径登记：没编号就入库，之后编号改名会让记录指向不存在的文件 */}
                   {!imported && applied && !numbered && (
@@ -4902,7 +5023,7 @@ const runScan = async () => {
             <div className="hint" style={{ marginTop: 4 }}>
               {i18n.t('k168903f9')}：
               {insideActiveLib
-                ? `当前库 / ${importTargetPath.join(' / ')}（目录已在库内，入库会自动登记）`
+                ? `当前库 / ${importTargetPath.join(' / ')}（目录已在库内，码 / 品名 / 运营齐了就自动登记）`
                 : `${activeFolder?.name || activeLibName || i18n.t('k1dae2087')} · ${i18n.t('k948019e4')}`}
             </div>
 

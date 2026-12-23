@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import sharp from 'sharp';
-import { db, getActiveLibrary, getLibraryGeneration } from '../db.js';
+import { db, getActiveLibrary, getLibraryGeneration, withTransaction } from '../db.js';
 import { ensureFolderUnderParent, linkImageToFolder } from '../folders.js';
 import { ingest, setTags } from '../library.js';
 import { assertWritableDir } from '../lib/safe-path.js';
@@ -1787,6 +1787,8 @@ export function register(app, ctx) {
         const temps = [];
         /** 已经改成最终名的目标文件：失败回滚时得先删掉，否则还原会覆盖成旧图 */
         const done = [];
+        /** 本次改名映射（原名绝对路径 → 最终名绝对路径），成功后同步图库记录的 abs_path */
+        const moves = [];
         const stamp = Date.now();
         // 两段式改名：先全部改成临时名，避免 1.jpg 已存在时互相覆盖。
         // 源里可能有多级子目录：最终都落到编码夹根（1.jpg…N.jpg），保证入库/上传的顺序唯一可靠
@@ -1802,6 +1804,7 @@ export function register(app, ctx) {
             const abs = path.join(dir, target);
             await fsp.rename(temps[i].tmp, abs);
             done.push(abs);
+            moves.push({ from: path.join(dir, temps[i].name), to: abs });
             temps[i].tmp = '';
           }
           // 图片都提到根了，把空出来的子目录清掉，别在输出里留下空壳
@@ -1825,6 +1828,35 @@ export function register(app, ctx) {
             } catch {
               /* 恢复失败时保留临时名，至少文件还在 */
             }
+          }
+        }
+        // 库内输出在编号前就可能被静默入库 / 监听登记过了：改名后不跟着改 abs_path，
+        // 那些记录会立刻变成「文件缺失」，标签也跟着丢。这里按 原名 → 新名 同步过去；
+        // 目标名已有一条旧记录（上次编号留下的）就把标签并进去，别留两条指向同一张图
+        if (!errors.length && moves.length) {
+          try {
+            const byExact = db.prepare('SELECT id, tags FROM images WHERE abs_path = ?');
+            const byLower = db.prepare('SELECT id, tags FROM images WHERE lower(abs_path) = lower(?) LIMIT 1');
+            const updPath = db.prepare('UPDATE images SET abs_path = ? WHERE id = ?');
+            const delRow = db.prepare('DELETE FROM images WHERE id = ?');
+            withTransaction(() => {
+              for (const m of moves) {
+                const from = byExact.get(m.from) || byLower.get(m.from);
+                if (!from?.id) continue;
+                const to = byExact.get(m.to) || byLower.get(m.to);
+                if (to?.id && to.id !== from.id) {
+                  const extra = String(from.tags || '').split(',').map((t) => t.trim()).filter(Boolean);
+                  const merged = mergeTags(to.tags, extra);
+                  if (merged.join(',') !== String(to.tags || '')) setTags(to.id, merged);
+                  delRow.run(from.id);
+                } else {
+                  updPath.run(m.to, from.id);
+                }
+              }
+            });
+          } catch (err) {
+            // 同步失败不影响改名本身；断链的记录仍可通过重新入库补回
+            console.warn('[barcode] 编号后同步图库路径失败', err?.message || err);
           }
         }
         results.push({ code, dir, files: await listImageFilesDeep(dir), errors });
