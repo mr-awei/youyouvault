@@ -2556,7 +2556,7 @@ const runScan = async () => {
         failed
           ? `入库完成：新登记 ${result.importedTotal} 张，${failed} 个错误`
           : `入库完成：新登记 ${result.importedTotal} 张${
-              result.importSkippedTotal ? `，已存在 ${result.importSkippedTotal} 张` : ''
+              result.importSkippedTotal ? `，已存在 ${result.importSkippedTotal} 张（标签已合并）` : ''
             }`,
         failed ? 'error' : 'info'
       );
@@ -2775,20 +2775,10 @@ const runScan = async () => {
   /** 库内入库时实际会落到的层级（11月 / 20261127） */
   const importTargetPath = [...(rootLib?.inside?.relPath || []), dateFolder.trim() || shootDate];
   /**
-   * 已经在当前库里就默认跳过入库（保留「仍要入库」给监听没跑起来的情况）。
-   * 只回收「自动跳过」：把输出目录改到库外后这一步要重新变成待办，
-   * 否则步骤条一直挂着「入库已完成」，用户以为已经登记过了。手动点的「跳过」不动。
+   * 已经在当前库里，不等于这一批「不用入库」：库监听只会按磁盘路径把图登记进去，
+   * 用户在这页填的产品名 / 运营 / 完整编码 / 主 SKU 它一个都不认识。
+   * 所以进入「入库」步时自动跑一遍入库（见下方 autoImport effect），不再默认跳过。
    */
-  const autoImportSkipRef = useRef(false);
-  useEffect(() => {
-    if (applied && insideActiveLib) {
-      autoImportSkipRef.current = true;
-      setImportSkipped(true);
-    } else if (applied && autoImportSkipRef.current) {
-      autoImportSkipRef.current = false;
-      setImportSkipped(false);
-    }
-  }, [applied, insideActiveLib]);
 
   /**
    * 编号失败的文件夹（只看这一步参与的）。
@@ -3016,6 +3006,24 @@ const runScan = async () => {
     `有 ${list.length} 个 SKU 缺完整编码（${list.slice(0, 3).join('、')}${
       list.length > 3 ? ' 等' : ''
     }），补齐后才能${action}${scan ? '' : '；也可以在下方取消勾选这些文件夹先跳过'}`;
+
+  /**
+   * 库内输出自动入库（见上方说明）：进入「入库」步就在后台跑，不用用户再点。
+   * 只自动跑一次（按日期目录 + 文件夹列表去重），失败不重试，按钮还在，用户可以手动重跑。
+   */
+  const autoImportKeyRef = useRef('');
+  useEffect(() => {
+    if (!insideActiveLib || currentKey !== 'import') return;
+    if (imported || importSkipped || applying) return;
+    if (!outputFolders.length) return;
+    // 编号会把文件改名：没编完就入库，图库记录指向的旧文件名会失效
+    if (!stepDone.number) return;
+    if (missingCodesFor('import').length || !pickedFolders('import').length) return;
+    const key = `${applied?.dateDir || manualDir || ''}|${outputFolders.map((f) => f.folder).join('|')}`;
+    if (autoImportKeyRef.current === key) return;
+    autoImportKeyRef.current = key;
+    void runImport();
+  }, [insideActiveLib, currentKey, imported, importSkipped, applying, outputFolders, stepDone.number, applied, manualDir]);
 
   /** 进入某一步前必须齐备的东西；返回空串表示可以进入 */
   const canEnterStep = (key: StepKey): string => {
@@ -4664,7 +4672,7 @@ const runScan = async () => {
               {currentKey === 'import' && (
                 <>
                   <button className="btn primary" onClick={runImport} disabled={applying}>
-                    {applyMode === 'import' ? '入库中…' : insideActiveLib ? '仍要入库' : '入库'}
+                    {applyMode === 'import' ? '入库中…' : imported ? '重新入库' : '入库'}
                   </button>
                   {/* 跳过是可逆的：点错了能退回来，否则只能重扫/重建才能让这一步重新变成待办 */}
                   <button
@@ -4826,7 +4834,7 @@ const runScan = async () => {
                   : '编码和产品图都齐了（产品名可以到上传前再补）。')}
               {currentKey === 'copy' &&
                 `将复制到：${outputDateDir || '请先选择输出根目录'}${
-                  insideActiveLib ? '；目录在当前库内，入库会自动跳过（库监听会登记）' : ''
+                  insideActiveLib ? '；目录在当前库内，到「入库」步会自动登记（写入产品名 / 运营 / 编码）' : ''
                 }`}
               {currentKey === 'ratio' &&
                 (ratios
@@ -4857,7 +4865,7 @@ const runScan = async () => {
                         imported.importPath?.length ? `（${imported.importPath.join(' / ')}）` : ''
                       }`
                     : insideActiveLib
-                      ? `图片已经在当前库「${importTargetPath.join(' / ')}」下，库监听会自动登记，默认跳过入库。`
+                      ? `图片已经在当前库「${importTargetPath.join(' / ')}」下，到这一步会自动入库并写入产品名 / 运营 / 编码标签，无需手动点。`
                       : `登记到图库：${activeFolder?.name || activeLibName || '图库根'}`}
                   {/* 图库按绝对路径登记：没编号就入库，之后编号改名会让记录指向不存在的文件 */}
                   {!imported && applied && !numbered && (
@@ -4894,7 +4902,7 @@ const runScan = async () => {
             <div className="hint" style={{ marginTop: 4 }}>
               {i18n.t('k168903f9')}：
               {insideActiveLib
-                ? `当前库 / ${importTargetPath.join(' / ')}（目录已在库内，默认跳过入库）`
+                ? `当前库 / ${importTargetPath.join(' / ')}（目录已在库内，入库会自动登记）`
                 : `${activeFolder?.name || activeLibName || i18n.t('k1dae2087')} · ${i18n.t('k948019e4')}`}
             </div>
 
