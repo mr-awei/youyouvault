@@ -227,28 +227,9 @@ export function register(app, ctx) {
       const files = (await collectImages(dir)).filter((f) => IMAGE_EXT.test(f.rel));
       if (!files.length) return res.status(400).json({ error: '这个文件夹里没有可上传的图片' });
 
-      // 后台已有同名原图就跳过，避免重复点「上传文件夹」时把同一批图再传一遍
-      const existingNames = new Set(
-        (Array.isArray(detail?.shootFiles) ? detail.shootFiles : [])
-          .map((f) => String(f?.originalName || '').toLowerCase())
-          .filter(Boolean)
-      );
-      const pending = files.filter(
-        (f) => !existingNames.has(`${sku}/${path.basename(f.rel)}`.toLowerCase())
-      );
-      const skipped = files.length - pending.length;
-      if (!pending.length) {
-        return res.json({
-          ok: true,
-          sku,
-          displayName: detail?.displayName || omsName || expectedName,
-          uploaded: 0,
-          skipped,
-          failed: [],
-          total: files.length,
-          shootCount: Array.isArray(detail?.shootFiles) ? detail.shootFiles.length : 0,
-        });
-      }
+      // 不按后台已有文件名跳过：用户明确要重新上传时继续传，重复 / 同名交给 OMS 服务端处理
+      const pending = files;
+      const skipped = 0;
 
       const uploaded = [];
       const failed = [];

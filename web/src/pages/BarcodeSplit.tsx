@@ -97,9 +97,8 @@ function describeUpload(res: OmsProductUploadResult): { outcome: UploadOutcome; 
   const failedList = Array.isArray(res.failed) ? res.failed : [];
   const failedParts = failedList.length;
   const parts = [
-    res.uploaded > 0 ? `已上传 ${res.uploaded} 张到 OMS` : `后台已有这 ${res.skipped} 张，未重复上传`,
+    res.uploaded > 0 ? `已上传 ${res.uploaded} 张到 OMS` : '没有上传图片',
   ];
-  if (res.uploaded > 0 && res.skipped) parts.push(`跳过 ${res.skipped} 张已存在`);
   if (failedParts) {
     parts.push(
       `${failedParts} 张失败：${failedList
