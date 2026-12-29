@@ -1,6 +1,6 @@
 # 优优图库 TuKu
 
-[![版本](https://img.shields.io/badge/version-1.11.4-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
+[![版本](https://img.shields.io/badge/version-1.11.5-2563eb.svg)](https://github.com/mr-awei/youyouvault/releases/latest)
 [![平台](https://img.shields.io/badge/platform-Windows%2010%2F11-5b6472.svg)](#2-系统要求与安装)
 [![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#7-架构与数据)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.5-339933.svg)](#8-开发命令)
@@ -83,7 +83,7 @@
 从 [Releases](https://github.com/mr-awei/youyouvault/releases/latest) 下载 `TuKu-Setup-<版本>.exe`。每个 Release 都附带 `SHA256SUMS.txt` 与说明里的 SHA256：
 
 ```powershell
-certutil -hashfile .\TuKu-Setup-1.11.4.exe SHA256
+certutil -hashfile .\TuKu-Setup-1.11.5.exe SHA256
 ```
 
 哈希一致再安装；不一致说明下载不完整或被替换。Release 同时附带 `TuKu-Setup-<版本>.exe.blockmap` 与 `latest.yml`，供客户端增量更新使用。
@@ -147,7 +147,7 @@ certutil -hashfile .\TuKu-Setup-1.11.4.exe SHA256
 | 6 | 白平衡 | 按文件夹分区，大图精调；每个夹点一次中性灰定色温色调 |
 | 7 | 图片编号 | 直接在**外层产品图缩略图**上按点击顺序选前五张，数字角标 1~5 就是最终 `1.jpg`…`5.jpg`；非 eBay 按拍摄顺序自动编号 |
 | 8 | 入库 | 把输出文件夹登记进当前图库，层级跟随磁盘目录，并把产品名 / 运营 / 完整编码 / 主 SKU 写成标签；**输出目录在当前库内时不等这一步**：某组拿到完整编码 + 产品名 + 运营名就自动静默登记（库监听只登记路径、不带这些信息），已登记的图只合并标签、不重复解码；编号改名会同步更新图库记录路径；本步只显示登记状态 |
-| 9 | 上传 OMS | 按 5 位主 SKU 核对名称后传 OSS；名称不一致返回 409，停下等待确认或一键改成后台名称 |
+| 9 | 上传 OMS | 按 5 位主 SKU 核对名称后传 OSS；名称不一致返回 409，停下等待确认或一键改成后台名称；后台已有同名文件也不跳过，整夹继续上传，由 OMS 服务端处理重名 |
 | 10 | 生成 Excel | 生成工作日报 xlsx；可复制成可直接粘贴进 Excel 的表格，也可另存文件夹截图 PNG |
 
 ### 4.2 扫描、OCR 与分组
@@ -179,6 +179,7 @@ certutil -hashfile .\TuKu-Setup-1.11.4.exe SHA256
 - **SKU 查询**：服务端按主 SKU 查视觉拍摄清单（`POST /wms/qc/qcBillDetail/printList`，body `{ pageNum:1, pageSize:50, mainSkuId }`），无结果时回退设计流程（`POST /oms-admin/visual/designProcess/list`，只取 `shootStatus='1'` 待拍摄）；并发 6，整批解析不再按 50 个 SKU 截断。
 - **缓存**：待拍摄结果缓存 120 秒；手动「重新查询 OMS」强制跳过短缓存，保证后台刚补的数据能立刻返回。
 - **上传 OSS**：`ali-oss` + STS 临时凭证；对象键 `visualDesignProcess/images/<日期>/<SKU>/<MD5>.<ext>`；回写 `designOss` / `addOssRecordBatch`。**本地不设 10 MB 上传上限**，与浏览器上传保持一致。
+- **同名文件继续上传**：客户端不再按后台已有文件名过滤或跳过；遇到服务器端同名文件时仍上传整夹图片，重名由 OMS 服务端自动处理，界面也不再显示「跳过 N 张已存在」。
 - **名称核对**：后台产品名与本地不一致返回 409 `name_mismatch`，支持行内修改或一键采用后台名称重试。
 - **只上传改动过**：现成文件夹流程默认只上传本次改动过的文件夹；全新条码流程默认全传。
 - **工作日报**：xlsx 为 A–L 共 12 列；运营列（C）按 SKU 设计单发起人写入，查不到留空；**M 列保留为表外空白列，不写单元格、列宽或边框**；L 列为文件夹截图，图片不重新编码，只按合并区尺寸设置显示大小；末尾保留空行。
@@ -437,7 +438,7 @@ npm run start          # 只跑本地服务
 | --- | --- |
 | `npm run typecheck` | 生成 DTO 类型 + 4 份 tsconfig 全量类型检查 |
 | `npm run lint` | ESLint + 零依赖语法 / `@ts-check` 闸门 |
-| `npm run unit` | 全部 `test/**/*.test.mjs`（`node --test`，当前 628 项） |
+| `npm run unit` | 全部 `test/**/*.test.mjs`（`node --test`，当前 630 项） |
 | `npm run smoke` | 真起服务跑接口冒烟（临时用户目录 + 一次性授权密钥，当前 119 项） |
 | `npm run bench:quick` | 2 万行快速基准（p50 / p95 门槛） |
 | `npm run bench` | 百万级基准（真 SQLite + 真 HTTP，超门槛即失败） |
@@ -464,7 +465,7 @@ npm run start          # 只跑本地服务
 | --- | --- |
 | `lint` | ESLint + 全量 `node --check` + 强制 `// @ts-check`（当前 255 个文件 0 错误） |
 | `typecheck` | 渲染层 / 主进程 / lib / server 四套 tsconfig + DTO 漂移检查 |
-| `unit` | 纯函数、数据库迁移、授权、同步决策、路径安全、更新策略、打包清单、条码分组 / OMS 等（当前 628 项） |
+| `unit` | 纯函数、数据库迁移、授权、同步决策、路径安全、更新策略、打包清单、条码分组 / OMS 等（当前 630 项） |
 | `smoke` | 真起服务：健康检查、401 / 带 token 200、首页 CSP、SSE、设置脱敏、免费 402 → 激活 → 放行（当前 119 项） |
 | `bench:quick` | 关键接口 p50 / p95 门槛（2 万行，当前 15 项） |
 | `verify:manual` | 检查 `scripts/manual` 下 8 个需真实数据 / 浏览器 / 模型的脚本登记齐全且语法通过 |
@@ -509,16 +510,16 @@ CI（`.github/workflows`）：
 
 ```bash
 # 1 升版本（同步 package.json 与 package-lock.json；文档同步改写）
-npm version 1.11.4 --no-git-tag-version
+npm version 1.11.5 --no-git-tag-version
 # 2 全量验证
 npm run verify
 # 3 提交
-git add -A && git commit -m "release: v1.11.4"
+git add -A && git commit -m "release: v1.11.5"
 git push origin main
 git push gitee main
 # 4 打 tag 并只推这一个 tag（CI 自动构建、生成 SHA256、发 Release）
-git tag v1.11.4
-git push origin v1.11.4
+git tag v1.11.5
+git push origin v1.11.5
 ```
 
 - tag 必须为 `v` + 版本号，且与 `package.json` 一致；`latest.yml`、安装包名、Release 说明都从 `package.json` 取版本。
@@ -645,6 +646,9 @@ npm run license:admin:dist   # 打包 exe
 
 **Q：上传为什么没有 10 MB 限制？**
 本地上传与浏览器上传已对齐，不再设本地 10 MB 限制；仍受 OSS / STS 与网络条件约束。
+
+**Q：服务器端已有同名文件会跳过吗？**
+不会。客户端已移除同名过滤，继续上传整夹，重名交给 OMS 服务端处理；结果行只报实际上传张数与失败项。
 
 **Q：图片在资源管理器改名 / 移位后库里红了？**
 设置 → 数据与维护 → 维护工具 →「重扫缺失 / 修复失配」，按大小、时间、哈希重关联；不要重新导入，会丢标签评分。

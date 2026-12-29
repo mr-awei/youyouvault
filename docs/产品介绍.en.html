@@ -222,7 +222,7 @@
         <li><b>No missed clear barcodes</b>: yellow-ratio prefilter plus four-orientation OCR; when the normal pass reads nothing, an enhanced greyscale pass runs, with 1D barcode decoding as fallback for strong-yellow labels. Misgrouped or ungrouped shots can be selected and re-recognised as barcodes.</li>
         <li><b>OMS integration</b>: sign in to OMS and resolve the full code / product name / operator from the 5-digit main SKU; signing in after opening the workflow re-queries automatically; batch resolution is no longer capped at 50 SKUs.</li>
         <li><b>Folders and quality</b>: output goes to <code>output root / date / code</code>; framing, white balance and numbering do not lower DPI or apply a second lossy compression; for eBay, click product thumbnails in order to pick the first five (badges 1–5).</li>
-        <li><b>Upload and report</b>: product photos are uploaded to OSS after name verification, with no 10 MB local cap; the daily report writes columns A–L, leaves M empty with no border, and fits folder screenshots into column L.</li>
+        <li><b>Upload and report</b>: product photos are uploaded to OSS after name verification, with no 10 MB local cap; files with the same name already on the server are still uploaded and handled by OMS; the daily report writes columns A–L, leaves M empty with no border, and fits folder screenshots into column L.</li>
         <li><b>Progress protection</b>: switching pages keeps the workflow mounted and preserves progress; Esc never exits the flow — only the reset button or restarting clears the session.</li>
       </ul>
       <p class="foot">An existing folder tree can also be selected and started from numbering, import, upload or report.</p>
@@ -518,7 +518,7 @@
 </div>
 
 <div class="foot">
-  TuKu 1.10.0 · Docs updated 2026-12-11 · Benchmarks are medians of 5 samples on Windows with a 20,000-asset library.<br>
+  TuKu 1.11.5 · Docs updated 2026-12-29 · Benchmarks are medians of 5 samples on Windows with a 20,000-asset library.<br>
   Features and shortcuts follow the in-app <b>F1</b> tutorial, which this page tracks.
 </div>
 
